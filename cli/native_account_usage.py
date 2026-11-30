@@ -9,6 +9,7 @@ import stat
 import time
 
 from native_account_process import Refusal, supervised_group
+import native_claude_key_usage as key_usage
 
 SCHEMA = "switchback/account-usage@1"
 FRESH_SECONDS = 900
@@ -131,6 +132,16 @@ def claude_windows(data, expected_account, now):
             names.add(name)
             result.append(window(name, raw.get("utilization"), raw.get("resets_at"), sampled, now, 10080))
     return result
+
+
+def signin_current(windows, now):
+    """True when the sign-in reading has a fresh account-wide window."""
+    for w in windows:
+        sampled = timestamp(w.get("sampled_at"))
+        if (w.get("name") in ("five_hour", "seven_day") and w.get("used_percent") is not None
+                and sampled is not None and -30 <= now - sampled <= FRESH_SECONDS):
+            return True
+    return False
 
 
 def model_slug(display):
@@ -420,22 +431,49 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                 row["identity_state"] = ("unknown" if row["observed_identity"] is None else
                     "unbound" if not binding else
                     "matched" if row["observed_identity"] == binding else "changed")
+                key_path = key_usage.key_file(runtime, slot.name, fs)
+                row["usage_key_configured"] = key_path is not None
+                previous = next((x for x in account_rows(cached)
+                    if x.get("provider") == native and x.get("slot") == slot.name
+                    and x.get("account_id") == row["account_id"]), {})
+                published = native_refresh is None and not should_refresh(args, native, slot.name)
                 if (identity.get("accountUuid") == binding.get("account_uuid") and
                         identity.get("organizationUuid") == binding.get("organization_uuid")):
-                    if should_refresh(args, native, slot.name) or native_refresh is not None:
+                    if not published:
                         row["windows"] = claude_windows(data, binding.get("account_uuid"), now)
                     else:
                         # Every consumer reads the published observation. A vendor-side
                         # /usage cache can change independently during an interactive run;
                         # it becomes visible here only after the collector publishes it.
-                        previous = next((x for x in account_rows(cached)
-                            if x.get("provider") == native and x.get("slot") == slot.name
-                            and x.get("account_id") == row["account_id"]), {})
                         row["windows"] = previous.get("windows", [])
                         row["observed_at"] = previous.get("observed_at")
+                        if previous.get("source") == key_usage.SOURCE:
+                            row["source"] = key_usage.SOURCE
+                elif published and row["identity_state"] == "unknown" and previous.get("source") == key_usage.SOURCE:
+                    # The sign-in is gone; the last key reading is still this slot's published observation.
+                    row["windows"] = previous.get("windows", [])
+                    row["observed_at"] = previous.get("observed_at")
+                    row["source"] = key_usage.SOURCE
                 else:
                     error = "identity_mismatch"
                 row["observed_at"] = next((w["sampled_at"] for w in row["windows"] if w.get("sampled_at")), row["observed_at"])
+                # The sign-in reading stays first. Only when it failed or is old, and a key is configured
+                # for this slot, one small key call reads the windows instead.
+                if (native_refresh is None and should_refresh(args, native, slot.name) and key_path is not None
+                        and row["identity_state"] in ("matched", "unknown")
+                        and (error or not signin_current(row["windows"], time.time()))):
+                    try:
+                        reading, sampled = key_usage.probe(key_path, min(timeout, 45))
+                    except Refusal as failure:
+                        if str(failure) == "usage refresh cancelled":
+                            raise
+                        error = error or "key_usage_unavailable"
+                    else:
+                        row["windows"] = key_usage.windows(reading, sampled, time.time(),
+                                                           row["windows"] or previous.get("windows", []), window)
+                        row["source"] = key_usage.SOURCE
+                        row["observed_at"] = iso(sampled)
+                        error = None
             else:
                 revision = login_revision(home)
                 if isinstance(refreshed, dict) and isinstance(refreshed.get("usage_windows"), list):
@@ -455,7 +493,7 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                     and x.get("observed_at") == row["observed_at"]
                     and (native != "codex" or x.get("login_revision") == row.get("login_revision"))), {})
                 error = error or previous.get("refresh_error")
-            if row["relogin_required"]:
+            if row["relogin_required"] and row["source"] != key_usage.SOURCE:
                 error = "authentication_required"
             if error:
                 row["refresh_error"] = error
@@ -743,7 +781,9 @@ def refresh_plan(groups, schedules, sb):
             "resets_at_ms": int(min(resets) * 1000) if resets else None,
             "last_attempt_at_ms": schedule.get("last_attempt_at_ms"),
             "consecutive_failures": schedule.get("consecutive_failures", 0),
-            "needs_login": bool(rows) and all(row.get("relogin_required") for row in rows),
+            # A seat with a usage key is still readable after its sign-in ends.
+            "needs_login": bool(rows) and all(row.get("relogin_required") and not row.get("usage_key_configured")
+                                              for row in rows),
             "enabled": not rows or any(row.get("enabled", True) for row in rows)})
     result, error = query([sb, "profile", "accounts", "refresh-plan",
                            "--observations-json", json.dumps(observations), "--json"], 15)

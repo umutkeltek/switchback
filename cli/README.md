@@ -577,6 +577,21 @@ Claude refresh uses its own `/usage` command in each isolated profile; native
 Codex uses app-server account/rate-limit reads for enrolled slots and the active
 default account.
 
+A Claude browser sign-in ends after a while; a key made with `claude setup-token`
+lasts longer but `/usage` gives no limits with it. When a slot's sign-in reading
+fails or is older than the 15-minute trust window, and a key is configured for that
+slot, the refresh makes one small call on the cheapest model with the key in an
+empty settings folder and reads the 5-hour and weekly windows from its
+`rate_limit_event`. Such a row has source `native/claude-key`. A limit reply is a
+reading (no room until the reset), not an error. The key call shows no
+model-scoped week (for example Fable), so that window stays unknown, never 0.
+Keys are configured outside the repository in `<runtime>/config/claude-usage-keys.json`
+(or the file named by `SB_CLAUDE_USAGE_KEYS`):
+`{"schema": "switchback/claude-usage-keys@1", "slots": {"<slot>": "/absolute/key/file"}}`.
+A key file must be a regular file owned by the user with mode 600; its value is
+passed only to the vendor CLI and never stored or printed. Optional
+`SB_CLAUDE_KEY_USAGE_MODEL` overrides the model (default `haiku`).
+
 ZAI and MiniMax quota now comes directly from their HTTPS quota APIs using the
 existing configured env credential references. Each provider account stays separate;
 no account is selected or switched by an observation. Route aliases with the

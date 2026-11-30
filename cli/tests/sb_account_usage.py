@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from unittest.mock import patch
 CLI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CLI))
 import native_account_usage as usage
+import native_claude_key_usage as key_usage
 
 spec = importlib.util.spec_from_file_location("native_accounts", CLI / "native-accounts.py")
 native = importlib.util.module_from_spec(spec)
@@ -360,6 +363,182 @@ class UsageTests(unittest.TestCase):
             coverage = {row["provider"]: row["reason"] for row in result["coverage"]}
             self.assertEqual(coverage, {"fixtureoff": usage.NO_COLLECTOR, "gatewayonly": usage.NO_COLLECTOR})
             self.assertEqual(set(usage.refresh_groups(result)), {"fixturebridge/*"})
+
+
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+log = os.environ["FAKE_KEY_LOG"]
+with open(log, "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"),
+                        "home": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\\n")
+with open(os.environ["FAKE_KEY_REPLY"]) as f:
+    sys.stdout.write(f.read())
+sys.exit(int(os.environ.get("FAKE_KEY_RC", "0")))
+"""
+
+
+class KeyUsageTests(unittest.TestCase):
+    """A seat whose sign-in reading failed reads its windows from one small call with its key."""
+    KEY = "fixture-key-value-never-shown"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="sb-key-usage-fixture-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.now = time.time()
+        self.identity = {"account_uuid": "account-one", "organization_uuid": "org"}
+        slot = self.root / "config/native-account-slots/claude/one"
+        slot.mkdir(parents=True)
+        native.write_json(slot / "slot.json", {"provider": "claude", "slot": "one", "enabled": True,
+                                               "identity": self.identity})
+        self.home = self.root / "config/claude/one"
+        self.home.mkdir(parents=True)
+        self.signin(age=86400)
+        keys = self.root / "keys"
+        keys.mkdir(mode=0o700)
+        self.key = keys / "one.token"
+        self.key.write_text(self.KEY + "\n")
+        self.key.chmod(0o600)
+        self.config = self.root / "elsewhere/claude-usage-keys.json"
+        self.config.parent.mkdir()
+        native.write_json(self.config, {"schema": key_usage.CONFIG_SCHEMA, "slots": {"one": str(self.key)}})
+        fake = self.root / "fake-claude"
+        fake.write_text(FAKE_CLAUDE)
+        fake.chmod(0o700)
+        self.log, self.reply = self.root / "calls.jsonl", self.root / "reply.txt"
+        self.answer(self.event("allowed", 0.15, 0.07))
+        env = {"SB_NATIVE_CLAUDE": str(fake), "FAKE_KEY_LOG": str(self.log), "FAKE_KEY_REPLY": str(self.reply),
+               key_usage.CONFIG_ENV: str(self.config), "FAKE_KEY_RC": "0"}
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fs = SimpleNamespace(read_json=native.read_json, write_json=native.write_json,
+            safe_dir=native.safe_dir, lock=native.lock,
+            valid_name=lambda x: isinstance(x, str) and native.NAME.fullmatch(x) is not None)
+
+    def signin(self, age, fable=37, oauth=True):
+        fetched = (self.now - age) * 1000
+        data = {"cachedUsageUtilization": {"fetchedAtMs": fetched, "accountUuid": "account-one", "utilization": {
+            "five_hour": {"utilization": 40, "resets_at": usage.iso(self.now + 3600)},
+            "seven_day": {"utilization": 50, "resets_at": usage.iso(self.now + 86400)},
+            "limits": [{"kind": "weekly_scoped", "percent": fable, "resets_at": usage.iso(self.now + 86400),
+                        "scope": {"model": {"display_name": "Fable"}}}]}}}
+        if oauth:
+            data["oauthAccount"] = {"accountUuid": "account-one", "organizationUuid": "org"}
+        native.write_json(self.home / ".claude.json", data)
+
+    def event(self, status, five, week, kind="five_hour"):
+        info = {"status": status, "resetsAt": int(self.now + 7200), "rateLimitType": kind,
+                "unifiedWindows": {"five_hour": {"utilization": five, "resetsAt": int(self.now + 7200),
+                                                 "status": "rejected" if status == "rejected" and kind == "five_hour" else "allowed"},
+                                   "seven_day": {"utilization": week, "resetsAt": int(self.now + 500000),
+                                                 "status": "allowed"},
+                                   "seven_day_overage_included": {"utilization": 0, "resetsAt": int(self.now + 500000)}}}
+        return [{"type": "system", "subtype": "init"}, {"type": "rate_limit_event", "rate_limit_info": info},
+                {"type": "result", "subtype": "success" if status != "rejected" else "error", "is_error": status == "rejected"}]
+
+    def answer(self, events):
+        self.reply.write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def calls(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def report(self, refresh=True, account=None):
+        account = account if account is not None else {"quota_error": "refresh_failed_or_invalid_cache"}
+        def query(command, timeout):
+            if command[1] == "account":
+                return account, None
+            return {"providers": []}, None
+        args = SimpleNamespace(provider="claude", slot="one", timeout=30, refresh=refresh)
+        with patch.object(usage, "query", side_effect=query), patch.object(Path, "home", return_value=self.root):
+            return usage.report(args, self.root, "fixture-sb", self.fs)["accounts"][0]
+
+    def test_failed_signin_reads_windows_from_one_key_call(self):
+        row = self.report()
+        self.assertEqual((row["source"], row["state"]), (key_usage.SOURCE, "fresh"))
+        self.assertNotIn("refresh_error", row)
+        windows = {w["name"]: w for w in row["windows"]}
+        self.assertEqual((windows["five_hour"]["used_percent"], windows["seven_day"]["used_percent"]), (15, 7))
+        self.assertEqual(windows["five_hour"]["resets_at"], usage.iso(int(self.now + 7200)))
+        self.assertEqual(windows["seven_day"]["resets_at"], usage.iso(int(self.now + 500000)))
+        self.assertEqual((windows["five_hour"]["state"], windows["seven_day"]["state"]), ("fresh", "fresh"))
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["token"], self.KEY)
+        self.assertNotEqual(calls[0]["home"], str(self.home))
+        self.assertIn("haiku", calls[0]["argv"])
+        self.assertFalse(Path(calls[0]["home"]).exists(), "the empty settings folder is removed")
+        # Every reader between refreshes sees the published key reading, also after the sign-in is gone.
+        self.signin(age=86400, oauth=False)
+        saved = self.report(refresh=False)
+        self.assertEqual((saved["source"], saved["state"]), (key_usage.SOURCE, "fresh"))
+        self.assertEqual(saved["windows"][1]["used_percent"], 7)
+        self.assertNotIn("refresh_error", saved)
+        self.assertEqual(len(self.calls()), 1, "a read never calls")
+        cache = (self.root / "state/account-usage.json").read_text()
+        self.assertNotIn(self.KEY, cache)
+
+    def test_working_signin_stays_first_and_never_spends_a_key_call(self):
+        self.signin(age=5)
+        row = self.report(account={"quota_current": True})
+        self.assertEqual(row["source"], "native/claude")
+        self.assertEqual(row["windows"][0]["used_percent"], 40)
+        self.assertEqual(self.calls(), [])
+
+    def test_model_window_the_key_cannot_see_is_unknown_never_old_or_zero(self):
+        row = self.report()
+        fable = next(w for w in row["windows"] if w["name"] == "seven_day_fable")
+        self.assertEqual((fable["model"], fable["limit_kind"]), ("Fable", "weekly_scoped"))
+        self.assertIsNone(fable["used_percent"])
+        self.assertIsNone(fable["remaining_percent"])
+        self.assertIsNone(fable["resets_at"])
+        self.assertEqual(fable["state"], "unknown")
+
+    def test_limit_reply_is_a_reading_of_no_room_until_the_reset(self):
+        self.answer(self.event("rejected", 1.0, 0.4))
+        os.environ["FAKE_KEY_RC"] = "1"
+        row = self.report()
+        self.assertEqual((row["source"], row["state"]), (key_usage.SOURCE, "fresh"))
+        self.assertNotIn("refresh_error", row)
+        five = row["windows"][0]
+        self.assertEqual((five["used_percent"], five["remaining_percent"]), (100, 0))
+        self.assertEqual(five["resets_at"], usage.iso(int(self.now + 7200)))
+        self.assertEqual(row["windows"][1]["used_percent"], 40)
+        # Even when the window's own figure lags, the rejection itself means no room.
+        self.assertEqual(key_usage.parse("".join(json.dumps(e) + "\n" for e in self.event("rejected", 0.98, 0.4)))["five_hour"][0], 100)
+
+    def test_failed_key_call_keeps_the_old_number_stale_with_an_error(self):
+        self.answer([{"type": "result", "subtype": "error", "is_error": True}])
+        row = self.report()
+        self.assertEqual(row["source"], "native/claude")
+        self.assertEqual(row["refresh_error"], "native_usage_unavailable")
+        self.assertNotEqual(row["state"], "fresh")
+        self.assertTrue(all(w["state"] != "fresh" for w in row["windows"]))
+
+    def test_no_configured_key_or_unsafe_key_file_makes_no_call(self):
+        self.key.chmod(0o644)
+        row = self.report()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(row["source"], "native/claude")
+        self.assertNotIn(self.KEY, json.dumps(row))
+        self.key.chmod(0o600)
+        native.write_json(self.config, {"schema": key_usage.CONFIG_SCHEMA, "slots": {"other": str(self.key)}})
+        row = self.report()
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(row["usage_key_configured"])
+
+    def test_signed_out_seat_with_a_key_is_still_scheduled(self):
+        observed = []
+        def query(command, timeout):
+            observed.extend(json.loads(command[command.index("--observations-json") + 1]))
+            return {"schema": "switchback/usage-refresh-plan@1",
+                    "collectors": [{"key": "claude/one", "due": False}]}, None
+        row = {"provider": "claude", "slot": "one", "source": key_usage.SOURCE, "relogin_required": True,
+               "usage_key_configured": True, "windows": [], "observed_at": None}
+        with patch.object(usage, "query", side_effect=query):
+            usage.refresh_plan({"claude/one": [row]}, {}, "fixture-sb")
+            usage.refresh_plan({"claude/one": [{**row, "usage_key_configured": False}]}, {}, "fixture-sb")
+        self.assertEqual([o["needs_login"] for o in observed], [False, True])
 
 
 if __name__ == "__main__":
