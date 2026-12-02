@@ -58,5 +58,29 @@ pub(crate) use cli::print_json;
 pub(crate) use serve::{engine_from_config, route_preview_json};
 
 pub fn run() -> anyhow::Result<()> {
+    ensure_tls_crypto_provider();
     cli::run()
+}
+
+/// Install one process-wide rustls crypto provider before any TLS client starts.
+///
+/// The dependency tree enables both rustls backends, so rustls cannot pick one by
+/// itself. Code that builds its own config (the forward proxy) never noticed, but a
+/// tap WebSocket to a `wss://` upstream goes through tokio-tungstenite's default
+/// config and panicked its worker ("Could not automatically determine the
+/// process-level CryptoProvider"). Codex sessions then fell back to plain HTTP.
+/// Installing aws-lc-rs matches what the forward proxy already falls back to.
+pub fn ensure_tls_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod tls_provider_tests {
+    #[test]
+    fn a_process_wide_tls_provider_is_installed_at_start() {
+        super::ensure_tls_crypto_provider();
+        assert!(tokio_rustls::rustls::crypto::CryptoProvider::get_default().is_some());
+        // A second call (another entry point) must be harmless.
+        super::ensure_tls_crypto_provider();
+    }
 }
