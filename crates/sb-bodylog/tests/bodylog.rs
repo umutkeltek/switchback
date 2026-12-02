@@ -5643,3 +5643,138 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
         );
     }
 }
+
+#[test]
+fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
+    // Live 2026-11-30 14:05Z-15:45Z: five archive reclaims of the g3 store (3,000-6,000
+    // segments each) made the live writer wait past its 10 s limit 39 times and the store
+    // dropped 1,069 bodies. Each segment's retirement looked up, inside the index write
+    // lock, the newest copy of every body hash in the segment. The empty body is in almost
+    // every segment and had 487,190 events, so each lookup sorted all of them (5 s cold).
+    // Its blob already pointed at a newer segment that still held it; nothing had to move.
+    const SEGMENTS: i64 = 12;
+    let root = temp_root("reclaim-live-writer-turn");
+    let state_dir = root.join("state");
+    let logger = BodyLogger::new(BodyLoggerConfig {
+        state_dir: state_dir.clone(),
+        archive_root: root.join("archive"),
+        legacy_jsonl: None,
+        inline_threshold_bytes: 16,
+    })
+    .unwrap();
+    let shared = b"the same body captured again and again in every segment";
+    let base = now_ms() - 20 * DAY_MS;
+    for segment in 0..SEGMENTS {
+        let at = base + segment * 16 * 60_000;
+        logger
+            .record_at(input(&format!("reclaim-shared-{segment}"), shared), at)
+            .unwrap();
+        let own = format!("reclaim-turn-own-body-of-segment-{segment}");
+        logger
+            .record_at(
+                input(&format!("reclaim-own-{segment}"), own.as_bytes()),
+                at + 1,
+            )
+            .unwrap();
+        logger.seal_active().unwrap();
+    }
+    let recent = logger
+        .record_at(input("reclaim-shared-recent", shared), now_ms() - DAY_MS)
+        .unwrap();
+    logger.seal_active().unwrap();
+    accept_receipt_for_present_segments(&logger, root.join("archive"));
+    let index = state_dir.join("body/index-v2.sqlite");
+    {
+        let mut conn = rusqlite::Connection::open(&index).unwrap();
+        let transaction = conn.transaction().unwrap();
+        transaction
+            .execute(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 1500000)
+                 INSERT INTO body_events
+                 SELECT 'shared-' || x, 'shared-' || x, 0, 'client_inbound', 'http', NULL, NULL,
+                        200, NULL, ?1, 56, 50,
+                        '/archive/2026/10/01/segments/other-' || (x % 5000) || '.sbcap',
+                        'archive_segment', 1, 'raw_local', 0, '{}'
+                 FROM n",
+                [&recent.body_sha256],
+            )
+            .unwrap();
+        // As live: the shared blob points at a newer segment that still holds the body.
+        transaction
+            .execute(
+                "UPDATE body_blobs SET storage = 'archive_segment', archive_path = ?2
+                 WHERE body_sha256 = ?1",
+                [&recent.body_sha256, &recent.archive_path],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+    }
+    let plan = logger.reclaim_plan(3).unwrap();
+    assert_eq!(plan.segments.len(), SEGMENTS as usize);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = std::sync::Arc::clone(&stop);
+        let index = index.clone();
+        std::thread::spawn(move || {
+            let mut waits = Vec::new();
+            let mut most_attempts = 0u64;
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let (waited, attempts, _) = live_like_write(&index, 1_000_000 + n);
+                waits.push(waited);
+                most_attempts = most_attempts.max(attempts);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (waits, most_attempts)
+        })
+    };
+    let started = Instant::now();
+    let report = logger
+        .reclaim_verified_segments(
+            CaptureReclaimOptions {
+                keep_days: 3,
+                confirm: true,
+            },
+            proof_for_reclaim_plan(&plan),
+        )
+        .unwrap();
+    let took = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let (waits, most_attempts) = writer.join().unwrap();
+    let longest = waits.iter().max().copied().unwrap_or_default();
+    eprintln!(
+        "reclaim of {} segments took {took:?}; live-like writer: {} writes, longest wait \
+         {longest:?}, most attempts {most_attempts}",
+        report.reclaimed_segments,
+        waits.len()
+    );
+    assert_eq!(report.reclaimed_segments, SEGMENTS as u64);
+    assert!(
+        waits.len() >= 5,
+        "the writer kept writing during the reclaim"
+    );
+    assert!(
+        most_attempts == 1 && longest < Duration::from_millis(250),
+        "the live writer waited {longest:?} over {most_attempts} attempts; a reclaim must leave \
+         it the index within its first 250 ms attempt (the store degrades at 10 s)"
+    );
+    // The shared body stays readable where its blob already pointed.
+    assert_eq!(logger.read_blob(&recent.body_sha256).unwrap(), shared);
+    let blob: (String, String) = rusqlite::Connection::open(&index)
+        .unwrap()
+        .query_row(
+            "SELECT storage, archive_path FROM body_blobs WHERE body_sha256 = ?1",
+            [&recent.body_sha256],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        blob,
+        ("archive_segment".to_string(), recent.archive_path.clone())
+    );
+    // A body only in a reclaimed segment loses its blob row, as before.
+    let own = logger.events_for_request("reclaim-own-0").unwrap();
+    assert!(own.is_empty());
+}

@@ -640,7 +640,16 @@ impl BodyLogger {
             "DELETE FROM body_events WHERE archive_path = ?1",
             params![segment.to_string_lossy().into_owned()],
         )?;
+        let segment_path = segment.to_string_lossy().into_owned();
         for hash in body_hashes {
+            // A blob that already points at another segment still holding this
+            // body needs no move. Checking that costs one segment's rows; the
+            // newest-copy lookup below sorts every event of the hash, and a body
+            // in almost every segment (the empty body: 487,190 events live on
+            // 2026-11-30) held this write lock past the live writer's 10 s limit.
+            if blob_points_at_another_holder(&transaction, &hash, &segment_path)? {
+                continue;
+            }
             let replacement: Option<(String, String)> = transaction
                 .query_row(
                     "SELECT storage, archive_path
@@ -1030,6 +1039,34 @@ fn validate_volume_anchor_mount(anchor: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// True when the blob row of `hash` points at a segment other than `retiring`
+/// that still has an event with this body, so retiring `retiring` leaves the
+/// blob readable where it is. Uses the `archive_path` index: one segment's rows.
+fn blob_points_at_another_holder(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    retiring: &str,
+) -> Result<bool> {
+    let location: Option<String> = conn
+        .query_row(
+            "SELECT archive_path FROM body_blobs WHERE body_sha256 = ?1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(location) = location else {
+        return Ok(false);
+    };
+    if location.is_empty() || location == retiring {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM body_events WHERE archive_path = ?1 AND body_sha256 = ?2)",
+        params![location, hash],
+        |row| row.get(0),
+    )?)
 }
 
 fn validate_sealed_projection_on(
