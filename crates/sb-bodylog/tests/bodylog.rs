@@ -1,4 +1,5 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2458,6 +2459,13 @@ fn sealed_projection_missing_its_manifest_fails_backup_planning_loudly() {
 }
 
 fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
+    backed_spool_fixture_with(tag, |_| {})
+}
+
+fn backed_spool_fixture_with(
+    tag: &str,
+    after_backup: impl FnOnce(&BodyLogger),
+) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
     let root = temp_root(tag);
     let mount = root.join("mount");
     fs::write(&mount, b"offline").unwrap();
@@ -2504,6 +2512,7 @@ fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, P
     let catalog = root
         .join("state/body/backup/catalog")
         .join(format!("{}.json", segment.segment_sha256));
+    after_backup(&logger);
     fs::remove_file(&mount).unwrap();
     fs::create_dir_all(&archive).unwrap();
     (
@@ -2513,6 +2522,34 @@ fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, P
         archive,
         catalog,
     )
+}
+
+#[test]
+fn verified_spool_drain_keeps_segments_sealed_after_the_receipt() {
+    let mut late = PathBuf::new();
+    let (_root, logger, backed, archive, _) =
+        backed_spool_fixture_with("verified-drain", |logger| {
+            let record = logger
+                .record_at(input("late-segment", b"not backed up yet"), now_ms())
+                .unwrap();
+            late = PathBuf::from(record.archive_path);
+            logger.seal_active().unwrap();
+        });
+    let report = logger.drain_verified_spool(NonZeroU64::MIN).unwrap();
+    assert_eq!(report.spool_segments_drained, 1);
+    assert!(!backed.exists());
+    assert!(
+        late.exists(),
+        "a post-receipt segment must stay on the spool"
+    );
+    assert!(archive.is_dir());
+
+    let followup = logger.drain_verified_spool(NonZeroU64::MIN).unwrap();
+    assert_eq!(followup.spool_segments_drained, 0);
+    assert_eq!(
+        followup.spool_segments_held[0].segment,
+        late.to_string_lossy()
+    );
 }
 
 #[test]

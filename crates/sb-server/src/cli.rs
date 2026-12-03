@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -379,6 +380,9 @@ enum BodyCmd {
         /// Only drain the spool into day partitions; skip retention deletes.
         #[arg(long)]
         drain_only: bool,
+        /// Limit this drain to sealed pieces with accepted NAS checksum receipts.
+        #[arg(long, requires_all = ["confirm", "drain_only"], conflicts_with = "compact")]
+        verified_spool_limit: Option<NonZeroU64>,
         /// After GC, compact the index (VACUUM INTO + atomic replace). Guarded;
         /// requires `--confirm` and refuses if any process holds the DB open.
         #[arg(long)]
@@ -1213,18 +1217,22 @@ fn run_body_cmd(action: BodyCmd, json: bool) -> anyhow::Result<()> {
             keep_days,
             confirm,
             drain_only,
+            verified_spool_limit,
             compact,
             batch_size,
         } => {
             let state_dir = state_dir.unwrap_or_else(default_body_state_dir);
             let config = body_logger_config(state_dir, archive_root, legacy_jsonl);
             let logger = open_existing_logger(config)?;
-            let report = logger.gc(GcOptions {
-                keep_days: resolve_keep_days(keep_days),
-                confirm,
-                drain_only,
-                batch_size: batch_size.unwrap_or(DEFAULT_GC_BATCH_SIZE),
-            })?;
+            let report = match verified_spool_limit {
+                Some(limit) => logger.drain_verified_spool(limit),
+                None => logger.gc(GcOptions {
+                    keep_days: resolve_keep_days(keep_days),
+                    confirm,
+                    drain_only,
+                    batch_size: batch_size.unwrap_or(DEFAULT_GC_BATCH_SIZE),
+                }),
+            }?;
             // Compaction is only meaningful (and only mutates) with --confirm.
             let compact_report = if compact {
                 Some(logger.compact(confirm)?)

@@ -20,6 +20,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1404,6 +1405,25 @@ impl BodyLogger {
     /// (mutating nothing) unless the archive root is mounted — absence of a day
     /// dir must never be conflated with an unmounted volume.
     pub fn gc(&self, opts: GcOptions) -> Result<GcReport> {
+        self.gc_with_spool_limit(opts, None)
+    }
+
+    pub fn drain_verified_spool(&self, limit: NonZeroU64) -> Result<GcReport> {
+        self.gc_with_spool_limit(
+            GcOptions {
+                confirm: true,
+                drain_only: true,
+                ..GcOptions::default()
+            },
+            Some(limit),
+        )
+    }
+
+    fn gc_with_spool_limit(
+        &self,
+        opts: GcOptions,
+        verified_spool_limit: Option<NonZeroU64>,
+    ) -> Result<GcReport> {
         let _operation = backup::backup_operation_lock(&self.config.state_dir)?;
         let now_ms = now_unix_ms();
         let archive_available = archive_root_available(&self.config.archive_root);
@@ -1457,7 +1477,7 @@ impl BodyLogger {
         }
 
         if opts.confirm {
-            self.drain_spool(&mut conn, now_ms, &mut report)?;
+            self.drain_spool(&mut conn, now_ms, &mut report, verified_spool_limit)?;
         } else {
             self.count_spool_pending(&mut report)?;
         }
@@ -1651,7 +1671,13 @@ impl BodyLogger {
     /// Move sealed spool segments into their original archive day partition,
     /// legacy spool blobs into today's partition, and legacy day-files into
     /// their own partition. The archive mount is checked by the caller.
-    fn drain_spool(&self, conn: &mut Connection, now_ms: i64, report: &mut GcReport) -> Result<()> {
+    fn drain_spool(
+        &self,
+        conn: &mut Connection,
+        now_ms: i64,
+        report: &mut GcReport,
+        verified_limit: Option<NonZeroU64>,
+    ) -> Result<()> {
         // Seal the segment owned by this logger before looking for drainable
         // work. Segments owned by another process have no manifest yet and are
         // skipped until that writer seals or restarts.
@@ -1684,6 +1710,9 @@ impl BodyLogger {
         };
         let mut turns = LiveWriterTurns::new();
         for src in segments {
+            if verified_limit.is_some_and(|limit| report.spool_segments_drained >= limit.get()) {
+                break;
+            }
             let Some(manifest) = read_verified_segment_manifest(&src)? else {
                 continue;
             };
@@ -1706,6 +1735,24 @@ impl BodyLogger {
             let Some(_source_lock) = try_acquire_segment_lock(&src)? else {
                 continue;
             };
+            if verified_limit.is_some() {
+                let hold = match self.spool_segment_has_verified_receipt(
+                    &src,
+                    &dest,
+                    &manifest.segment_sha256,
+                ) {
+                    Ok(true) => None,
+                    Ok(false) => Some("awaiting NAS checksum receipt".into()),
+                    Err(error) => Some(format!("spool drain receipt check failed: {error}")),
+                };
+                if let Some(reason) = hold {
+                    report.spool_segments_held.push(HeldSpoolSegment {
+                        segment: src.to_string_lossy().into_owned(),
+                        reason,
+                    });
+                    continue;
+                }
+            }
             if let Some(parent) = dest.parent() {
                 ensure_private_directory(parent)?;
             }
@@ -1763,6 +1810,10 @@ impl BodyLogger {
             fs::remove_file(&src)?;
             fs::remove_file(&src_manifest)?;
             report.spool_segments_drained += 1;
+        }
+
+        if verified_limit.is_some() {
+            return Ok(());
         }
 
         // Blob files: spool/blobs/sha256/<2>/<sha>.zst -> archive/<today>/blobs/...

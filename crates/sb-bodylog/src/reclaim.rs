@@ -344,6 +344,40 @@ impl BodyLogger {
         write_catalog_entry(&self.config.state_dir, &entry)
     }
 
+    pub(super) fn spool_segment_has_verified_receipt(
+        &self,
+        source: &Path,
+        destination: &Path,
+        segment_sha256: &str,
+    ) -> Result<bool> {
+        let path = catalog_path(&self.config.state_dir, segment_sha256)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        validate_regular_contained(&path, &[backup_dir(&self.config.state_dir).as_path()])?;
+        let entry: RemoteSegmentEntry = serde_json::from_slice(&bytes)?;
+        validate_catalog_entry(&entry)?;
+        if entry.state != RemoteSegmentState::VerifiedLocal
+            || entry.segment_sha256 != segment_sha256
+            || (Path::new(&entry.segment_path) != source
+                && Path::new(&entry.segment_path) != destination)
+        {
+            return Err(BodyLogError::new("spool catalog custody does not match"));
+        }
+        self.validate_accepted_catalog_receipt(&entry)?;
+        self.validate_local_catalog_entry(&entry)?;
+        let manifest = segment_manifest_path(source);
+        validate_regular_contained(&manifest, &[self.spool_dir.as_path()])?;
+        if sha256_hex(&fs::read(manifest)?) != entry.manifest_sha256 {
+            return Err(BodyLogError::new(
+                "spool manifest differs from the NAS receipt",
+            ));
+        }
+        Ok(true)
+    }
+
     // Caller holds the store's backup-operation lock. Relocation changes physical
     // coordinates only: both accepted hashes and all remote custody proof survive.
     pub(super) fn relocate_backed_spool_segment(
