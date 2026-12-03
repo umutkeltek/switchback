@@ -4441,9 +4441,64 @@ EOF
   esac
 }
 
+# z.ai background slot (2026-12-03). The z.ai coding plan caps how many requests may
+# run at the same time on one key; past that it answers HTTP 429 with error 1302
+# ("Rate limit reached for requests"), which is not the token quota (1308). Several
+# overlapping background runs fill it, and an interactive z.ai chat on the same key then
+# retries 429s until it gives up. So every background run on the z.ai key, whatever the
+# launcher (claude-zai -p, claude-zai-full -p, codex-zai exec, the -direct variants),
+# first takes ONE shared slot and holds it until it exits. Interactive runs (no -p for
+# Claude; no exec/review for Codex, e.g. a T3 app-server) never wait.
+#
+# Waiting queues with a plain message. The wait is bounded by SB_ZAI_BG_WAIT seconds
+# (default 3600) so a hung holder cannot block forever; a caller that set its own
+# timeout (`timeout N claude-zai -p`, subprocess timeout=N) ends the wait at N itself,
+# so the caller's own budget is the real bound. Past the wait: exit 75 (EX_TEMPFAIL).
+# The lock is taken with -e so it survives the exec into the client; it ends when
+# that process exits. SB_ZAI_BG_GATE=0 turns the slot off; SB_ZAI_BG_LOCK moves it.
+_zai_background_run() {
+  local client="$1"; shift
+  case "$client" in
+    claude) (( ${argv[(Ie)-p]} || ${argv[(Ie)--print]} )) ;;
+    codex)
+      while (( $# )); do
+        case "$1" in
+          -c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--add-dir|--enable|--disable|--local-provider)
+            shift 2 ;;
+          -*) shift ;;
+          exec|e|review) return 0 ;;
+          *) return 1 ;;
+        esac
+      done
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
+_zai_background_slot() {
+  local client="$1"; shift
+  [[ "${SB_ZAI_BG_GATE:-1}" != 0 ]] || return 0
+  _zai_background_run "$client" "$@" || return 0
+  zmodload zsh/system 2>/dev/null || return 0
+  local lock="${SB_ZAI_BG_LOCK:-${SB_STATE}/zai-background.lock}"
+  local limit="${SB_ZAI_BG_WAIT:-3600}" started=$SECONDS
+  if ! { : >>| "$lock" } 2>/dev/null; then
+    print -r -- "sb: cannot open ${lock}; this z.ai background run goes on without the shared slot." >&2
+    return 0
+  fi
+  zsystem flock -e -t 0 "$lock" 2>/dev/null && return 0
+  print -r -- "sb: another background z.ai run holds the slot (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
+  if ! zsystem flock -e -t "$limit" -i 1 "$lock" 2>/dev/null; then
+    print -r -- "sb: waited ${limit}s for the z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
+    exit 75
+  fi
+  print -r -- "sb: got the z.ai background slot after $(( SECONDS - started ))s." >&2
+}
+
 _run_codex_lane() {
   local name="$1"; shift
   source "$(_lane_file "$name")" 2>/dev/null || { print -P "%F{red}no such lane:%f $name  (add it: sb lane add $name)"; return 1; }
+  [[ "$name" == zai ]] && _zai_background_slot codex "$@"
 local codex_route="${SB_LANE_CODEX_ROUTE:-${SB_LANE_ROUTE:-}}"
 [[ -n "$codex_route" ]] || { print -P "%F{red}lane '$name' has no Codex route%f (add it with --openai-url)"; return 1; }
   # Codex (Responses) → the Switchback engine → the lane's coding provider (Responses→Chat
@@ -4885,6 +4940,7 @@ _exec_codex_provider_mode "${name}-direct" "sblane-${name}-direct" "$SB_LANE_DIR
 _run_codex_lane_direct() {
 local name="$1"; shift
 source "$(_lane_file "$name")" 2>/dev/null || { print -P "%F{red}no such lane:%f $name (add it: sb lane add $name)"; return 1; }
+  [[ "$name" == zai ]] && _zai_background_slot codex "$@"
 [[ -n "${SB_LANE_DIRECT_ROUTE:-}" ]] || { print -P "%F{red}lane '$name' has no direct Codex route%f"; return 1; }
 _up || print -P "%F{yellow}warning:%f engine :18765 down -- sb reload" >&2
 if [[ "${SB_LANE_HEADROOM:-0}" == "1" ]]; then
@@ -4901,6 +4957,7 @@ _exec_codex_provider_mode "${name}-direct" "sblane-${name}-direct" "$SB_LANE_DIR
 _run_claude_lane() {
   local name="$1"; shift
   source "$(_lane_file "$name")" 2>/dev/null || { print -P "%F{red}no such lane:%f $name  (add it: sb lane add $name)"; return 1; }
+  [[ "$name" == zai ]] && _zai_background_slot claude "$@"
   if [[ -z "${SB_LANE_ANTHROPIC_TAP:-}" && -n "${SB_LANE_ROUTE:-}" ]]; then
     print -P "%F{8}claude -> ${name} lane · gateway route ${SB_LANE_ROUTE} · no Anthropic tap%f" >&2
     _run_claude_gateway_model "$name" "$SB_LANE_ROUTE" "$@"
@@ -4989,6 +5046,7 @@ _exec_claude_provider_mode "$profile_label" "http://127.0.0.1:${claude_endpoint_
 _run_claude_lane_direct() {
 local name="$1"; shift
 source "$(_lane_file "$name")" 2>/dev/null || { print -P "%F{red}no such lane:%f $name (add it: sb lane add $name)"; return 1; }
+  [[ "$name" == zai ]] && _zai_background_slot claude "$@"
 local kv; kv="$(_lane_keyval "$SB_LANE_KEY_ENV")"
 [[ -n "$kv" ]] || { print -P "%F{yellow}key not set:%f sb lane key $name"; return 1; }
 local url; url="$(_lane_direct_url "${SB_LANE_ANTHROPIC_URL:-}")"

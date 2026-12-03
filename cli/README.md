@@ -480,6 +480,15 @@ sb claude --provider zai [args]    # Claude Code → verbatim Anthropic tap → 
 sb codex  --provider zai [args]    # Codex → engine (Responses→Chat) → provider
 ```
 
+**z.ai background slot.** The z.ai coding plan caps how many requests run at once on
+one key (HTTP 429, error 1302). Every *background* run on the z.ai lane — Claude with
+`-p`/`--print`, Codex `exec`/`e`/`review`, Headroom or `-direct`, whichever wrapper
+started it — takes one shared lock (`$SB_STATE/zai-background.lock`) and holds it until
+it exits, so background work runs one at a time and interactive sessions (Claude without
+`-p`, a Codex app-server) never wait. A waiting run prints that it is in line and waits
+up to `SB_ZAI_BG_WAIT` seconds (default 3600; a caller's own timeout ends it sooner),
+then exits 75. `SB_ZAI_BG_GATE=0` turns the slot off; `SB_ZAI_BG_LOCK` moves it.
+
 Two transports, picked automatically per agent:
 
 - **Claude Code** speaks Anthropic Messages and most coding plans expose an Anthropic
