@@ -48,6 +48,12 @@ expect_fg codex -c 'model_providers.sblane-zai.base_url="http://127.0.0.1:1/x"' 
 expect_fg codex -c exec app-server
 expect_fg codex "fix the exec path"
 expect_fg codex
+expect_bg codex --remote ws://127.0.0.1:1 exec x
+# An option missing its value must not hang the parser (zsh `shift 2` with one arg left does not shift).
+for lone in -m -c --enable; do
+  out="$( (timeout 5 zsh -c "source '$SB'; _zai_background_run codex $lone; print rc=\$?") 2>&1 )"
+  [[ "$out" == *"rc=1"* ]] && ok "codex $lone without a value ends the parse" || fail "codex $lone hung or failed: $out"
+done
 
 # 2. Every z.ai lane runner takes the slot; another lane does not.
 for runner in _run_claude_lane _run_claude_lane_direct _run_codex_lane _run_codex_lane_direct; do

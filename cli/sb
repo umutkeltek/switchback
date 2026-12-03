@@ -4463,7 +4463,8 @@ _zai_background_run() {
     codex)
       while (( $# )); do
         case "$1" in
-          -c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--add-dir|--enable|--disable|--local-provider)
+          -c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--add-dir|--enable|--disable|--local-provider|--remote|--remote-auth-token-env)
+            (( $# >= 2 )) || return 1
             shift 2 ;;
           -*) shift ;;
           exec|e|review) return 0 ;;
