@@ -71,6 +71,7 @@ cat > "${HOME}/.claude/settings.json" <<'EOF'
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
   "env": {
+    "DISABLE_AUTOUPDATER": "1",
     "ANTHROPIC_BASE_URL": "https://should-not-copy.example",
     "ANTHROPIC_AUTH_TOKEN": "should-not-copy"
   }
@@ -233,12 +234,17 @@ run_sb run codex --with zai --version
 run_sb run codex --with zai-direct --version
 run_sb claude-zai --version
 zai_settings="${CLAUDE_PROFILES}/_providers/zai-lane/settings.json"
+jq -e '.env.DISABLE_AUTOUPDATER == "1"' "$zai_settings" >/dev/null || fail "new Claude lane did not inherit the update freeze"
 jq -S . "$zai_settings" > "${zai_settings}.canonical" && mv "${zai_settings}.canonical" "$zai_settings"
 zai_settings_sha_before="$(shasum -a 256 "$zai_settings" | awk '{print $1}')"
 run_sb claude-zai --version
 zai_settings_sha_after="$(shasum -a 256 "$zai_settings" | awk '{print $1}')"
 [[ "$zai_settings_sha_before" == "$zai_settings_sha_after" ]] || fail "semantic settings reseed changed canonical bytes"
+direct_home="${CLAUDE_PROFILES}/_providers/zai-direct"
+mkdir -p "$direct_home"
+print -r -- '{"env":{"DISABLE_AUTOUPDATER":"0"}}' > "$direct_home/settings.json"
 run_sb claude-zai-direct --version
+jq -e '.env.DISABLE_AUTOUPDATER == "0"' "$direct_home/settings.json" >/dev/null || fail "launch replaced the profile update setting"
 run_sb run claude --with zai --version
 run_sb run claude --with zai-direct --version
 run_sb codex-neuralwatt --version

@@ -2978,9 +2978,20 @@ fn lane_install_codex_scout_repairs_config_with_backup() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn seed_claude_update_freeze(home: &Path) {
+    let settings = home.join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        settings,
+        r#"{"env":{"DISABLE_AUTOUPDATER":"1","GLOBAL_ONLY":"private"}}"#,
+    )
+    .unwrap();
+}
+
 #[test]
 fn claude_lane_define_is_dry_run_by_default_and_preserves_unrelated_settings() {
     let dir = temp_dir("claude-lane-define");
+    seed_claude_update_freeze(&dir);
     let config = write_config_text(&dir, CLAUDE_LANE_CFG);
     let lane_root = dir.join("lanes");
     let profile_root = dir.join("profiles");
@@ -2996,6 +3007,8 @@ fn claude_lane_define_is_dry_run_by_default_and_preserves_unrelated_settings() {
     fs::write(&settings, original).unwrap();
 
     let dry_run = claude_lane_define_command(&config, &lane_root, &profile_root)
+        .env("SB_CLAUDE_USER_CONFIG_DIR", dir.join(".claude"))
+        .env("HOME", dir.join("isolated-home"))
         .env("SWITCHBACK_SCOUT_API_KEY", "super-secret-sentinel")
         .output()
         .unwrap();
@@ -3019,6 +3032,8 @@ fn claude_lane_define_is_dry_run_by_default_and_preserves_unrelated_settings() {
 
     let applied = claude_lane_define_command(&config, &lane_root, &profile_root)
         .arg("--apply")
+        .env("SB_CLAUDE_USER_CONFIG_DIR", dir.join(".claude"))
+        .env("HOME", dir.join("isolated-home"))
         .env("SWITCHBACK_SCOUT_API_KEY", "super-secret-sentinel")
         .output()
         .unwrap();
@@ -3035,6 +3050,8 @@ fn claude_lane_define_is_dry_run_by_default_and_preserves_unrelated_settings() {
     let record_text = fs::read_to_string(&record).unwrap();
     let settings_text = fs::read_to_string(&settings).unwrap();
     let settings_json: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+    assert_eq!(settings_json["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert!(settings_json["env"].get("GLOBAL_ONLY").is_none());
     assert_eq!(settings_json["theme"], "dark");
     assert_eq!(settings_json["env"]["KEEP_ME"], "yes");
     assert_eq!(settings_json["effortLevel"], "max");
@@ -3392,6 +3409,7 @@ fn launch_profiles_split_direct_and_headroom_wrappers_without_injected_tool_sear
 #[test]
 fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
     let dir = temp_dir("launch-profile-qwen-parity");
+    seed_claude_update_freeze(&dir);
     // Same reason as the zai fixtures above: `tap.exists` now fails post-apply
     // without a declared tap for the qwen lane's own port.
     let spliced = LAUNCH_PROFILE_CFG.replace(
@@ -3414,9 +3432,14 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
         &projection_root,
     );
 
-    let apply = launch_profile_command("apply", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let profile_command = |action| {
+        let mut command = launch_profile_command(action, Some("claude-qwen"), &command_paths);
+        command
+            .env("HOME", &dir)
+            .env_remove("SB_CLAUDE_USER_CONFIG_DIR");
+        command
+    };
+    let apply = profile_command("apply").output().unwrap();
     assert!(
         apply.status.success(),
         "stdout={}\nstderr={}",
@@ -3437,6 +3460,8 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
     assert!(provider_lane.contains("SB_LANE_HEADROOM_PORT='8791'"));
     assert!(provider_lane.contains("SB_LANE_CLAUDE_VIA_TAP='1'"));
     assert!(provider_lane.contains("SB_LANE_CLAUDE_SUBAGENT_MODEL='qwen3.7-max'"));
+    assert_eq!(settings["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert!(settings["env"].get("GLOBAL_ONLY").is_none());
     assert_eq!(settings["model"], "qwen3.8-max-preview");
     assert_eq!(settings["effortLevel"], "xhigh");
     assert_eq!(
@@ -3468,17 +3493,24 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
     assert_eq!(conformance["authority"]["compound_role"], "consumer");
     assert!(conformance.get("credential_ref").is_none());
 
-    let clean_diff = launch_profile_command("diff", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let clean_diff = profile_command("diff").output().unwrap();
     assert!(clean_diff.status.success());
     let clean_json: serde_json::Value = serde_json::from_slice(&clean_diff.stdout).unwrap();
     assert_eq!(clean_json["changed"], false);
 
+    let mut without_freeze = settings.clone();
+    without_freeze["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("DISABLE_AUTOUPDATER");
+    fs::write(&settings_path, serde_json::to_vec(&without_freeze).unwrap()).unwrap();
+    assert!(profile_command("apply").output().unwrap().status.success());
+    let reseeded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(reseeded, settings);
+
     fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o644)).unwrap();
-    let permission_drift = launch_profile_command("diff", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let permission_drift = profile_command("diff").output().unwrap();
     assert!(permission_drift.status.success());
     let permission_json: serde_json::Value =
         serde_json::from_slice(&permission_drift.stdout).unwrap();
@@ -3490,9 +3522,7 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
         .any(
             |artifact| artifact["kind"] == "harness_settings" && artifact["mode_matches"] == false
         ));
-    let permission_heal = launch_profile_command("apply", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let permission_heal = profile_command("apply").output().unwrap();
     assert!(permission_heal.status.success());
     let permission_heal_json: serde_json::Value =
         serde_json::from_slice(&permission_heal.stdout).unwrap();
@@ -3503,15 +3533,14 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
     );
 
     let mut drifted = settings;
+    drifted["env"]["DISABLE_AUTOUPDATER"] = serde_json::json!("0");
     drifted["model"] = serde_json::json!("tampered-model");
     fs::write(
         &settings_path,
         format!("{}\n", serde_json::to_string_pretty(&drifted).unwrap()),
     )
     .unwrap();
-    let drift = launch_profile_command("diff", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let drift = profile_command("diff").output().unwrap();
     assert!(drift.status.success());
     let drift_json: serde_json::Value = serde_json::from_slice(&drift.stdout).unwrap();
     assert_eq!(drift_json["changed"], true);
@@ -3521,22 +3550,19 @@ fn qwen_profile_has_parity_and_apply_heals_only_generated_drift() {
         .iter()
         .any(|artifact| artifact["kind"] == "harness_settings" && artifact["changed"] == true));
 
-    let doctor = launch_profile_command("doctor", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let doctor = profile_command("doctor").output().unwrap();
     assert!(doctor.status.success(), "JSON doctor reports drift in-band");
     let doctor_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
     assert_eq!(doctor_json["ok"], false);
 
-    let heal = launch_profile_command("apply", Some("claude-qwen"), &command_paths)
-        .output()
-        .unwrap();
+    let heal = profile_command("apply").output().unwrap();
     assert!(heal.status.success());
     let heal_json: serde_json::Value = serde_json::from_slice(&heal.stdout).unwrap();
     assert_eq!(heal_json["applied"], true);
     assert_eq!(heal_json["doctor"]["ok"], true);
     let healed: serde_json::Value =
         serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    assert_eq!(healed["env"]["DISABLE_AUTOUPDATER"], "0");
     assert_eq!(healed["model"], "qwen3.8-max-preview");
 
     fs::remove_dir_all(dir).unwrap();

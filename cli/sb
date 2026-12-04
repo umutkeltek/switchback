@@ -4668,9 +4668,11 @@ if (( ${#mirror_keys[@]} )); then
 fi
 
 user_settings="$(_claude_user_config_dir)/settings.json"
-if [[ -f "$user_settings" && "$mirror_json" != "[]" ]]; then
+if [[ -f "$user_settings" ]]; then
 user_json="$(jq -c --argjson keys "$mirror_json" '
-  with_entries(select((.key | IN($keys[])) and .value != null))
+  (try .env.DISABLE_AUTOUPDATER catch null) as $updater
+  | with_entries(select((.key | IN($keys[])) and .value != null))
+  | if $updater == "1" then .DISABLE_AUTOUPDATER = "1" else . end
 ' "$user_settings" 2>/dev/null || print -r -- "{}")"
 else
 user_json="{}"
@@ -4699,6 +4701,8 @@ def put_env_if_missing($key; $value):
 | if ($model != "" and ((.model // "") == "")) then .model = $model else . end
 | if ($effort != "" and ((.effortLevel // "") == "")) then .effortLevel = $effort else . end
 | if ($helper != "" and $skip_helper == "0" and (((.apiKeyHelper // "") == "") or ((.apiKeyHelper // "") == "none"))) then .apiKeyHelper = $helper else . end
+| if $user.DISABLE_AUTOUPDATER == "1" and (env_obj | has("DISABLE_AUTOUPDATER") | not)
+  then .env = (env_obj + {"DISABLE_AUTOUPDATER": "1"}) else . end
 | put_env_if_missing("CLAUDE_CODE_AUTO_COMPACT_WINDOW"; $compact)
 | put_env_if_missing("ANTHROPIC_DEFAULT_OPUS_MODEL"; $opus)
 | put_env_if_missing("ANTHROPIC_DEFAULT_SONNET_MODEL"; $sonnet)

@@ -1489,6 +1489,23 @@ fn render_lane_record(definition: &ClaudeLaneDefinition) -> String {
     out
 }
 
+fn seed_claude_update_freeze(env: &mut Map<String, Value>) {
+    const KEY: &str = "DISABLE_AUTOUPDATER";
+    if env.contains_key(KEY) {
+        return;
+    }
+    let path = std::env::var_os("SB_CLAUDE_USER_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("settings.json"))
+        .unwrap_or_else(user_claude_settings_path);
+    let settings = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    if settings.as_ref().and_then(|doc| doc["env"][KEY].as_str()) == Some("1") {
+        env.insert(KEY.to_string(), json!("1"));
+    }
+}
+
 fn render_settings(
     existing: Option<&str>,
     definition: &ClaudeLaneDefinition,
@@ -1508,6 +1525,7 @@ fn render_settings(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("existing settings.json env must be an object"))?;
+    seed_claude_update_freeze(env);
     for key in [
         "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -3539,6 +3557,7 @@ fn render_launch_profile_settings(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("existing settings.json env must be an object"))?;
+    seed_claude_update_freeze(env);
     let capture_headers =
         merge_profile_capture_headers(env.get("ANTHROPIC_CUSTOM_HEADERS"), bundle)?;
     env.insert(
@@ -3596,6 +3615,7 @@ const OWNED_SETTINGS_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
     "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    "DISABLE_AUTOUPDATER",
 ];
 
 /// Permission keys mirrored from the operator's global Claude settings under
@@ -6214,7 +6234,8 @@ client_profiles:
         let bundle = resolve_launch_profile(&doc, &cfg_minimax(), "claude-minimax")
             .expect("claude bundle resolves");
         let settings =
-            render_launch_profile_settings(None, &bundle).expect("claude settings render");
+            render_launch_profile_settings(Some(r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#), &bundle)
+                .expect("claude settings render");
         let v: Value = serde_json::from_str(&settings).expect("parseable JSON");
         // Snapshot the structural shape Switchback owns in a Claude settings
         // doc. Drift here means the prime-agent arm leaked into the Claude
@@ -6227,6 +6248,7 @@ client_profiles:
                 "ANTHROPIC_CUSTOM_HEADERS": profile_capture_headers(&bundle),
                 "ANTHROPIC_CUSTOM_MODEL_OPTION": "MiniMax-M3",
                 "ANTHROPIC_DEFAULT_FABLE_MODEL": "MiniMax-M3",
+                "DISABLE_AUTOUPDATER": "0",
                 "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
                 "CLAUDE_CODE_SUBAGENT_MODEL": "MiniMax-M3"
             }
