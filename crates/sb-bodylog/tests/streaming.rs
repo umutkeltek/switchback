@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sb_bodylog::{BodyEventInput, BodyLogger, BodyLoggerConfig, CaptureStage};
+use sb_bodylog::{BodyEventInput, BodyLogger, BodyLoggerConfig, CaptureSpillFailure, CaptureStage};
 use sha2::{Digest, Sha256};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -416,6 +416,191 @@ fn hostile_expanded_size_and_crc_fail_before_emitting_unverified_bytes() {
     logger
         .read_record_body_to(&record, &mut std::io::sink())
         .unwrap();
+    drop(logger);
+    fs::remove_dir_all(root).unwrap();
+}
+
+// 2026-12-04 G3 incident shape: about 24 identical 857,027-byte replies opened
+// spills inside one second. Fixed 66 MiB worst-case reservations capped the
+// store at 15 open spills, so the rest were kept as metadata only.
+const BURST_BODY_BYTES: usize = 857_027;
+const BURST_CAPTURES: usize = 24;
+
+#[test]
+fn burst_of_small_spills_is_not_capped_by_worst_case_reservations() {
+    let (root, _, logger) = spill_fixture("burst");
+    let body = vec![b'b'; BURST_BODY_BYTES];
+    let mut open = Vec::new();
+    for index in 0..BURST_CAPTURES {
+        let mut spill = logger
+            .begin_capture_spill(seed(&format!("burst-{index}")))
+            .unwrap_or_else(|error| panic!("burst capture {index} refused: {error}"));
+        spill.write_all(&body).unwrap();
+        open.push((index, spill));
+    }
+    let peak = logger.capture_spill_status().unwrap();
+    assert_eq!(peak.partial_captures as usize, BURST_CAPTURES);
+    assert!(peak.reserved_bytes <= peak.quota_bytes);
+    // One abandoned capture keeps its truthful prefix and its reservation.
+    let (_, abandoned) = open.pop().unwrap();
+    drop(abandoned);
+    let mut recorded = 0;
+    for (index, spill) in open {
+        let ready = spill.finish(seed(&format!("burst-{index}"))).unwrap();
+        let record = logger.record_capture_spill(&ready).unwrap();
+        assert_ne!(record.storage, "metadata_only");
+        assert_eq!(record.body_bytes, BURST_BODY_BYTES as u64);
+        recorded += 1;
+    }
+    assert_eq!(recorded, BURST_CAPTURES - 1);
+    let status = logger.capture_spill_status().unwrap();
+    assert_eq!(status.partial_captures, 1);
+    assert!(status.reserved_bytes > 0);
+    let recovered = logger.ready_capture_spills(2).unwrap();
+    assert_eq!(recovered.len(), 1);
+    let record = logger.record_capture_spill(&recovered[0]).unwrap();
+    assert_eq!(record.metadata["capture_prefix_only"], true);
+    assert_eq!(record.body_bytes, BURST_BODY_BYTES as u64);
+    drop(recovered);
+    assert_eq!(logger.capture_spill_status().unwrap().reserved_bytes, 0);
+    // Released credit admits the next full capture.
+    let mut next = logger.begin_capture_spill(seed("after-burst")).unwrap();
+    next.write_all(&body).unwrap();
+    let ready = next.finish(seed("after-burst")).unwrap();
+    logger.record_capture_spill(&ready).unwrap();
+    assert_eq!(logger.capture_spill_status().unwrap().reserved_bytes, 0);
+    drop(ready);
+    drop(logger);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn committed_spill_cleanup_waits_for_a_briefly_held_resource_lock() {
+    let (root, _, logger) = spill_fixture("cleanup-wait");
+    let mut spill = logger.begin_capture_spill(seed("cleanup-wait")).unwrap();
+    spill.write_all(b"committed body").unwrap();
+    let ready = spill.finish(seed("cleanup-wait")).unwrap();
+    let lock_path = root.join("state/body/spool/capture-queue/resource.lock");
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        holder.unlock().unwrap();
+    });
+    let record = logger.record_capture_spill(&ready);
+    release.join().unwrap();
+    let record = record.expect("cleanup must wait out a short admission, not leak the slot");
+    assert_eq!(record.body_bytes, b"committed body".len() as u64);
+    assert_eq!(logger.capture_spill_status().unwrap().reserved_bytes, 0);
+    drop(ready);
+    drop(logger);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn spill_admission_failures_are_split_by_cause() {
+    let (root, _, logger) = spill_fixture("causes");
+    let queue = root.join("state/body/spool/capture-queue");
+    // Count bound: the 65th pending capture is a quota refusal.
+    let mut open = Vec::new();
+    let error = loop {
+        match logger.begin_capture_spill(seed("count")) {
+            Ok(spill) => open.push(spill),
+            Err(error) => break error,
+        }
+        assert!(open.len() <= 64);
+    };
+    assert_eq!(open.len(), 64);
+    assert_eq!(
+        CaptureSpillFailure::of(&error),
+        CaptureSpillFailure::QuotaExhausted
+    );
+    assert_eq!(
+        CaptureSpillFailure::of(&error).admission_reason(),
+        "capture_spill_admission_quota"
+    );
+    drop(open);
+    for entry in fs::read_dir(&queue).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    // Lock held past the two-second budget.
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(queue.join("resource.lock"))
+        .unwrap();
+    holder.lock().unwrap();
+    let error = logger.begin_capture_spill(seed("locked")).unwrap_err();
+    holder.unlock().unwrap();
+    assert_eq!(
+        CaptureSpillFailure::of(&error).admission_reason(),
+        "capture_spill_admission_lock_timeout"
+    );
+    // Filesystem refusal.
+    fs::remove_file(queue.join("resource.lock")).unwrap();
+    fs::create_dir(queue.join("resource.lock")).unwrap();
+    let error = logger.begin_capture_spill(seed("io")).unwrap_err();
+    assert_eq!(
+        CaptureSpillFailure::of(&error).admission_reason(),
+        "capture_spill_admission_io"
+    );
+    drop(logger);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn growing_spills_are_bounded_by_bytes_and_unreadable_journals_by_worst_case() {
+    let (root, _, logger) = spill_fixture("growth");
+    let chunk = vec![b'g'; 64 * 1024];
+    let wanted = 16 * 1024 * 1024 + 1;
+    let mut open = Vec::new();
+    let (failed, error) = loop {
+        let mut spill = logger.begin_capture_spill(seed("growth")).unwrap();
+        let mut written = 0;
+        let mut failure = None;
+        while written < wanted {
+            let take = chunk.len().min(wanted - written);
+            if let Err(error) = spill.write_all(&chunk[..take]) {
+                failure = Some(error);
+                break;
+            }
+            written += take;
+        }
+        match failure {
+            Some(error) => break (spill, error),
+            None => open.push(spill),
+        }
+        assert!(open.len() <= 16);
+    };
+    // 15 x 66 MiB fit in 1 GiB; the 16th cannot grow to 32 MiB.
+    assert_eq!(open.len(), 15);
+    assert_eq!(
+        CaptureSpillFailure::of_write(&error).write_reason(),
+        "capture_spill_growth_quota"
+    );
+    let status = logger.capture_spill_status().unwrap();
+    assert!(status.reserved_bytes <= status.quota_bytes);
+    drop(failed);
+    drop(open);
+    drop(logger);
+    fs::remove_dir_all(root).unwrap();
+
+    let (root, _, logger) = spill_fixture("unreadable");
+    let queue = root.join("state/body/spool/capture-queue");
+    drop(logger.begin_capture_spill(seed("make-root")).unwrap());
+    let small = logger.capture_spill_status().unwrap().reserved_bytes;
+    assert_eq!(small, 10 * 1024 * 1024);
+    fs::create_dir(queue.join("body_0_p0_0")).unwrap();
+    let status = logger.capture_spill_status().unwrap();
+    assert_eq!(status.invalid_captures, 1);
+    assert_eq!(status.reserved_bytes, small + 66 * 1024 * 1024);
     drop(logger);
     fs::remove_dir_all(root).unwrap();
 }

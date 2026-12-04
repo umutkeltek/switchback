@@ -41,7 +41,9 @@ mod spill;
 pub mod spool_plan;
 mod streaming;
 pub use selected_recovery::SelectedRecoveryReport;
-pub use spill::{CaptureSpill, CaptureSpillStatus, ReadyCapture, HTTP_SPILL_MAX_BODY_BYTES};
+pub use spill::{
+    CaptureSpill, CaptureSpillFailure, CaptureSpillStatus, ReadyCapture, HTTP_SPILL_MAX_BODY_BYTES,
+};
 
 pub use backup::{
     CaptureBackupPlan, CaptureBackupPlanItem, CaptureBackupReceipt, CaptureBackupReceiptItem,
@@ -107,17 +109,29 @@ pub const KEEP_DAYS_ENV: &str = "SWITCHBACK_BODY_KEEP_DAYS";
 pub type Result<T> = std::result::Result<T, BodyLogError>;
 
 #[derive(Debug)]
-pub struct BodyLogError(String);
+pub struct BodyLogError {
+    message: String,
+    /// Set only when the error came from the filesystem, so callers can tell a
+    /// disk failure from a refused invariant.
+    io_kind: Option<std::io::ErrorKind>,
+}
 
 impl BodyLogError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            io_kind: None,
+        }
+    }
+
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        self.io_kind
     }
 }
 
 impl std::fmt::Display for BodyLogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "body log error: {}", self.0)
+        write!(f, "body log error: {}", self.message)
     }
 }
 
@@ -125,19 +139,22 @@ impl std::error::Error for BodyLogError {}
 
 impl From<std::io::Error> for BodyLogError {
     fn from(value: std::io::Error) -> Self {
-        BodyLogError(value.to_string())
+        Self {
+            message: value.to_string(),
+            io_kind: Some(value.kind()),
+        }
     }
 }
 
 impl From<rusqlite::Error> for BodyLogError {
     fn from(value: rusqlite::Error) -> Self {
-        BodyLogError(value.to_string())
+        Self::new(value.to_string())
     }
 }
 
 impl From<serde_json::Error> for BodyLogError {
     fn from(value: serde_json::Error) -> Self {
-        BodyLogError(value.to_string())
+        Self::new(value.to_string())
     }
 }
 

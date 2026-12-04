@@ -211,6 +211,10 @@ async fn exhausted_spool_refuses_before_consuming_client_body() {
     let records = events(&logger, 1).await;
     assert_eq!(records[0].storage, "metadata_only");
     assert_eq!(records[0].body_bytes, 0);
+    assert_eq!(
+        records[0].metadata["gap"]["reason"],
+        "capture_spill_admission_quota"
+    );
 }
 
 struct Fixture {

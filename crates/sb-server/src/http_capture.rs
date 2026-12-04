@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use sb_bodylog::{
-    BodyCaptureGap, BodyEventInput, BodyLogger, CaptureMode, CaptureSpill, ReadyCapture,
-    HTTP_SPILL_MAX_BODY_BYTES,
+    BodyCaptureGap, BodyEventInput, BodyLogger, CaptureMode, CaptureSpill, CaptureSpillFailure,
+    ReadyCapture, HTTP_SPILL_MAX_BODY_BYTES,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
@@ -118,6 +118,20 @@ struct State {
     budget: Arc<MemoryBudget>,
 }
 
+/// Name the cause of a refused spill in the gap reason, and log the detail
+/// (no body bytes) so a burst can be told apart from a disk fault later.
+fn admission_gap(error: sb_bodylog::BodyLogError) -> &'static str {
+    let reason = CaptureSpillFailure::of(&error).admission_reason();
+    tracing::warn!(reason, %error, "HTTP capture spill admission refused");
+    reason
+}
+
+fn write_gap(error: &std::io::Error) -> &'static str {
+    let reason = CaptureSpillFailure::of_write(error).write_reason();
+    tracing::warn!(reason, %error, "HTTP capture spill write refused");
+    reason
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpCapture {
     state: Arc<Mutex<Option<State>>>,
@@ -172,9 +186,7 @@ impl HttpCapture {
                 {
                     return Err("pressure_metadata_only");
                 }
-                logger
-                    .begin_capture_spill(seed)
-                    .map_err(|_| "capture_spill_admission_failed")
+                logger.begin_capture_spill(seed).map_err(admission_gap)
             })();
             (result, memory)
         })
@@ -362,14 +374,12 @@ impl HttpCapture {
                         }
                         let mut spill = logger
                             .begin_capture_spill(seed.ok_or("capture_seed_unavailable")?)
-                            .map_err(|_| "capture_spill_admission_failed")?;
+                            .map_err(admission_gap)?;
                         for chunk in body
                             .chunks(IO_CHUNK_BYTES)
                             .chain(bytes.chunks(IO_CHUNK_BYTES))
                         {
-                            spill
-                                .write_all(chunk)
-                                .map_err(|_| "capture_spill_write_failed")?;
+                            spill.write_all(chunk).map_err(|error| write_gap(&error))?;
                         }
                         Ok(spill)
                     })();
@@ -395,9 +405,7 @@ impl HttpCapture {
                         .chunks(IO_CHUNK_BYTES)
                         .try_for_each(|chunk| spill.write_all(chunk));
                     (
-                        result
-                            .map(|_| spill)
-                            .map_err(|_| "capture_spill_write_failed"),
+                        result.map(|_| spill).map_err(|error| write_gap(&error)),
                         metadata_memory,
                     )
                 })

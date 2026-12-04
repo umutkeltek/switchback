@@ -4,9 +4,78 @@ use super::*;
 
 pub const HTTP_SPILL_MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
 const SCRATCH_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
-const RESERVATION_BYTES: u64 = 66 * 1024 * 1024;
+/// Scratch held besides the body: seed/ready/append journals and frame framing.
+const METADATA_RESERVE_BYTES: u64 = 2 * 1024 * 1024;
+/// Body allowance of a new capture. A larger body grows its own reservation
+/// under the resource lock, so a burst of small bodies is not counted as a
+/// burst of 32 MiB bodies.
+const INITIAL_BODY_CAPACITY: u64 = 4 * 1024 * 1024;
+/// Worst case for one capture (66 MiB). Also charged for any journal whose
+/// recorded allowance cannot be read, including journals written before
+/// allowances were recorded.
+const RESERVATION_BYTES: u64 = reservation_for(HTTP_SPILL_MAX_BODY_BYTES);
 const MAX_PENDING_CAPTURES: usize = 64;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const SCHEMA: &str = "switchback/http-capture-spill@1";
+const QUOTA_EXHAUSTED: &str = "capture spill scratch quota exhausted";
+const RESOURCE_BUSY: &str = "capture spill resource owner is busy";
+
+/// The body bytes and the encoded frame copy both live in scratch until the
+/// append commits.
+const fn reservation_for(body_capacity: u64) -> u64 {
+    body_capacity * 2 + METADATA_RESERVE_BYTES
+}
+
+/// Why a spill could not be admitted or grown. Each cause gets its own gap
+/// reason so a quota cap, a lock wait and a disk error are never one number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureSpillFailure {
+    /// The store's fixed scratch quota or pending-capture bound is full.
+    QuotaExhausted,
+    /// The cross-process resource lock stayed held past the wait budget.
+    LockTimeout,
+    /// The filesystem refused an operation.
+    Io,
+    /// A journal or inventory invariant refused the capture.
+    Invalid,
+}
+
+impl CaptureSpillFailure {
+    pub fn of(error: &BodyLogError) -> Self {
+        match error.message.as_str() {
+            QUOTA_EXHAUSTED => Self::QuotaExhausted,
+            RESOURCE_BUSY => Self::LockTimeout,
+            _ if error.io_kind().is_some() => Self::Io,
+            _ => Self::Invalid,
+        }
+    }
+
+    /// Classify a failed `CaptureSpill` write; a growth refusal travels
+    /// inside the `io::Error`.
+    pub fn of_write(error: &std::io::Error) -> Self {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<BodyLogError>())
+            .map_or(Self::Io, Self::of)
+    }
+
+    pub fn admission_reason(self) -> &'static str {
+        match self {
+            Self::QuotaExhausted => "capture_spill_admission_quota",
+            Self::LockTimeout => "capture_spill_admission_lock_timeout",
+            Self::Io => "capture_spill_admission_io",
+            Self::Invalid => "capture_spill_admission_invalid",
+        }
+    }
+
+    pub fn write_reason(self) -> &'static str {
+        match self {
+            Self::QuotaExhausted => "capture_spill_growth_quota",
+            Self::LockTimeout => "capture_spill_growth_lock_timeout",
+            Self::Io | Self::Invalid => "capture_spill_write_failed",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Intent {
@@ -16,6 +85,25 @@ struct Intent {
     input: BodyEventInput,
     body_bytes: Option<u64>,
     body_sha256: Option<String>,
+    /// Body bytes this capture has reserved. Absent means the worst case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_capacity: Option<u64>,
+}
+
+impl Intent {
+    fn body_capacity(&self) -> u64 {
+        self.body_capacity
+            .unwrap_or(HTTP_SPILL_MAX_BODY_BYTES)
+            .min(HTTP_SPILL_MAX_BODY_BYTES)
+    }
+
+    fn reservation(&self) -> u64 {
+        let capacity = self.body_capacity();
+        reservation_for(
+            self.body_bytes
+                .map_or(capacity, |bytes| bytes.min(capacity)),
+        )
+    }
 }
 
 /// This handle owns one bounded reservation. Dropping it preserves the partial.
@@ -177,6 +265,32 @@ fn admission_lock(file: &fs::File, timeout: std::time::Duration) -> Result<bool>
     }
 }
 
+/// Scratch charged to one pending directory: its recorded allowance, never
+/// less than what its body file already holds, and the worst case when its
+/// journal cannot be read.
+fn directory_reservation(directory: &Path) -> u64 {
+    let ready = directory.join("ready.json");
+    let intent = if ready.exists() {
+        read_intent(&ready)
+    } else {
+        read_intent(&directory.join("seed.json"))
+    };
+    let recorded = intent.map_or(RESERVATION_BYTES, |intent| intent.reservation());
+    let on_disk = fs::symlink_metadata(directory.join("body.raw"))
+        .map_or(0, |metadata| reservation_for(metadata.len()));
+    recorded.max(on_disk)
+}
+
+/// Pending directories and their reserved bytes. Call with the resource lock.
+fn reserved(root: &Path) -> Result<(usize, u64)> {
+    let pending = directories(root)?;
+    let bytes = pending
+        .iter()
+        .map(|directory| directory_reservation(directory))
+        .sum();
+    Ok((pending.len(), bytes))
+}
+
 impl CaptureSpill {
     pub(super) fn begin(root: &Path, input: BodyEventInput) -> Result<Self> {
         #[cfg(not(unix))]
@@ -190,19 +304,20 @@ impl CaptureSpill {
             input,
             body_bytes: None,
             body_sha256: None,
+            body_capacity: Some(INITIAL_BODY_CAPACITY),
         };
         let seed = input_bytes(&intent)?;
         let quota = owned_file(&root.join("resource.lock"), true)?;
-        if !admission_lock(&quota, std::time::Duration::from_secs(2))? {
-            return Err(BodyLogError::new("capture spill resource owner is busy"));
+        if !admission_lock(&quota, LOCK_WAIT)? {
+            return Err(BodyLogError::new(RESOURCE_BUSY));
         }
-        // Fixed reservations count even empty/crashed partial directories.
-        // No disk error, timeout or restart silently acknowledges that evidence.
-        let pending = directories(root)?.len();
-        if pending >= MAX_PENDING_CAPTURES
-            || (pending as u64 + 1) * RESERVATION_BYTES > SCRATCH_QUOTA_BYTES
+        // Reservations count even empty/crashed partial directories, at the
+        // worst case when their journal is unreadable. No disk error, timeout
+        // or restart silently acknowledges that evidence.
+        let (pending, reserved) = reserved(root)?;
+        if pending >= MAX_PENDING_CAPTURES || reserved + intent.reservation() > SCRATCH_QUOTA_BYTES
         {
-            return Err(BodyLogError::new("capture spill scratch quota exhausted"));
+            return Err(BodyLogError::new(QUOTA_EXHAUSTED));
         }
         let directory = root.join(&intent.event_id);
         fs::create_dir(&directory)?;
@@ -234,14 +349,52 @@ impl CaptureSpill {
     pub fn finish(self, input: BodyEventInput) -> Result<ReadyCapture> {
         self.descriptor.finish(self.file, input)
     }
+
+    /// Raise this capture's allowance to hold `wanted` body bytes. The new
+    /// allowance is durable in seed.json before any byte past the old one is
+    /// written, so a crash never leaves more on disk than is reserved.
+    fn grow(&mut self, wanted: u64) -> Result<()> {
+        let current = self.descriptor.intent.body_capacity();
+        let target = wanted
+            .max(current.saturating_mul(2))
+            .min(HTTP_SPILL_MAX_BODY_BYTES);
+        let root = self
+            .descriptor
+            .directory
+            .parent()
+            .ok_or_else(|| BodyLogError::new("missing spill parent"))?;
+        let quota = owned_file(&root.join("resource.lock"), false)?;
+        if !admission_lock(&quota, LOCK_WAIT)? {
+            return Err(BodyLogError::new(RESOURCE_BUSY));
+        }
+        let (_, reserved) = reserved(root)?;
+        let mut intent = self.descriptor.intent.clone();
+        intent.body_capacity = Some(target);
+        let extra = intent
+            .reservation()
+            .saturating_sub(self.descriptor.intent.reservation());
+        if reserved + extra > SCRATCH_QUOTA_BYTES {
+            return Err(BodyLogError::new(QUOTA_EXHAUSTED));
+        }
+        write_intent(
+            &self.descriptor.directory.join("seed.json"),
+            &input_bytes(&intent)?,
+        )?;
+        self.descriptor.intent = intent;
+        Ok(())
+    }
 }
 
 impl Write for CaptureSpill {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.written.saturating_add(bytes.len() as u64) > HTTP_SPILL_MAX_BODY_BYTES {
+        let wanted = self.written.saturating_add(bytes.len() as u64);
+        if wanted > HTTP_SPILL_MAX_BODY_BYTES {
             return Err(std::io::Error::other(
                 "HTTP capture body exceeds 32 MiB spill limit",
             ));
+        }
+        if wanted > self.descriptor.intent.body_capacity() {
+            self.grow(wanted).map_err(std::io::Error::other)?;
         }
         let count = self.file.write(bytes)?;
         self.written += count as u64;
@@ -421,6 +574,7 @@ impl ReadyCapture {
                         metadata: record.metadata,
                         body: Vec::new(),
                     },
+                    body_capacity: None,
                 };
                 return Ok(Some(Self {
                     descriptor: SpillDescriptor {
@@ -511,7 +665,7 @@ impl BodyLogger {
         }
         let mut ready = Vec::new();
         let mut pending = directories(&root)?;
-        // At most fifteen reservations exist. Rotate admission so a held or
+        // At most MAX_PENDING_CAPTURES reservations exist. Rotate admission so a held or
         // failing journal cannot starve later captures across maintenance ticks.
         if !pending.is_empty() {
             let offset = (now_unix_ms().div_euclid(1000) as usize) % pending.len();
@@ -588,7 +742,7 @@ impl CaptureSpillStatus {
                 }
                 Err(_) => status.invalid_captures += 1,
             }
-            status.reserved_bytes += RESERVATION_BYTES;
+            status.reserved_bytes += directory_reservation(&directory);
         }
         Ok(status)
     }
@@ -686,7 +840,9 @@ impl ReadyCapture {
             return Ok(());
         }
         let quota = owned_file(&logger.capture_spill_root().join("resource.lock"), false)?;
-        if !try_lock_file(&quota)? {
+        // Wait like admission does. Giving up at once let a burst of
+        // admissions keep committed captures charged against the quota.
+        if !admission_lock(&quota, LOCK_WAIT)? {
             return Err(BodyLogError::new(
                 "capture spill cleanup resource owner is busy",
             ));
