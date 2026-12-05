@@ -160,7 +160,10 @@ quota transaction, then refuses if it remains busy. Each upload reader retains t
 slow reads and cancellation; publication waits until all readers close. ModeD
 responses use streaming capture, preserving interrupted prefixes with their
 original upstream status. Metadata-only and capture-off policies never stage
-payload bytes. WebSocket capture retains its existing limits. These bounds do
+payload bytes. WebSocket capture flushes after 4 MiB of frame payload and keeps
+frames whole. An encoded frame chunk up to 32 MiB shares the tap's 64 MiB
+capture queue. Larger chunks produce a gap with their encoded length and hash.
+These bounds do
 not describe whole-process RSS or buffers owned by the transport, provider, or caller.
 
 The streaming capture adapter shares 96 MiB of credits for metadata, inline

@@ -70,6 +70,8 @@ static TAP_TERMINAL_DRAINS: tokio::sync::Semaphore = tokio::sync::Semaphore::con
 const TAP_CAPTURE_QUEUE_CAPACITY: usize = 256;
 const TAP_CAPTURE_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const TAP_CAPTURE_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
+const TAP_WEBSOCKET_CAPTURE_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
+const _: () = assert!(TAP_WEBSOCKET_CAPTURE_BODY_MAX_BYTES <= TAP_CAPTURE_QUEUE_MAX_BYTES);
 const TAP_WEBSOCKET_CAPTURE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const TAP_CAPTURE_RETRY_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const TAP_CAPTURE_PERSISTENCE_FAILURES_TO_DEGRADE: u64 = 3;
@@ -899,7 +901,11 @@ impl CaptureWorker {
             return;
         }
 
-        if input.body.len() > TAP_CAPTURE_BODY_MAX_BYTES {
+        let body_limit = match input.protocol.as_str() {
+            "websocket" => TAP_WEBSOCKET_CAPTURE_BODY_MAX_BYTES,
+            _ => TAP_CAPTURE_BODY_MAX_BYTES,
+        };
+        if input.body.len() > body_limit {
             let gap = BodyCaptureGap {
                 reason: "body_limit_exceeded".to_string(),
                 body_sha256: format!("{:x}", Sha256::digest(&input.body)),
@@ -4308,6 +4314,51 @@ mod tests {
             "bounded capture must slow producers, never discard accepted jobs"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_websocket_frames_round_trip_and_oversized_chunks_keep_a_gap() {
+        let root = temp_capture_root("ws-large-frames");
+        let logger = BodyLogger::new(BodyLoggerConfig {
+            state_dir: root.join("state"),
+            archive_root: root.join("archive"),
+            legacy_jsonl: None,
+            inline_threshold_bytes: 1,
+        })
+        .unwrap();
+        let worker = CaptureWorker::new(logger.clone()).unwrap();
+        let mut capture = WebSocketCapture::new(
+            worker,
+            "test-tap".into(),
+            "req-ws-large".into(),
+            "https://upstream.invalid".into(),
+            TapCaptureContext::default(),
+        );
+        let text = "x".repeat(21 * 1024 * 1024);
+        capture.record_client(&AxumWsMessage::Text(text.clone().into()));
+        capture.record_upstream(&TungsteniteMessage::Text(
+            "y".repeat(32 * 1024 * 1024).into(),
+        ));
+        write_websocket_capture(capture, 101);
+
+        let events = wait_for_body_events(&logger, "req-ws-large", 3, Duration::from_secs(15));
+        assert_eq!(events.len(), 3);
+        let inbound = events
+            .iter()
+            .find(|e| e.capture_stage == "client_inbound")
+            .unwrap();
+        assert_eq!(inbound.storage, "archive_segment");
+        let stored = logger.read_blob(&inbound.body_sha256).unwrap();
+        let chunk: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(chunk["frames"][0]["body"].as_str(), Some(text.as_str()));
+        assert_eq!(chunk["frames"][0]["sequence"], 1);
+        let outbound = events
+            .iter()
+            .find(|e| e.capture_stage == "client_response")
+            .unwrap();
+        assert_eq!(outbound.storage, "metadata_only");
+        assert_eq!(outbound.metadata["gap"]["reason"], "body_limit_exceeded");
+        assert!(outbound.body_bytes > 32 * 1024 * 1024);
     }
 
     #[test]
