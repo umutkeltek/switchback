@@ -55,6 +55,23 @@ assert_contains "$profile_plan" "--wrapper-root ${SB_PROFILE_WRAPPER_ROOT}"
 assert_contains "$profile_plan" "--projection-root ${SB_PROFILE_PROJECTION_ROOT}"
 assert_contains "$profile_plan" "--config ${SB_CONFIG}"
 
+stale_audit="${TMPDIR}/profile-audit.json"
+mkdir -p "${SB_CONFIG:h}"
+print -r -- '{}' > "$stale_audit"
+touch -t 202601010000 "$stale_audit"
+print -r -- 'routes: []' > "$SB_CONFIG"
+_switchback() { print -ru2 -- "Error: exact route \`zai/glm-5.4\` is not configured"; return 1; }
+stale_rc=0
+stale_out="$(SB_LAUNCH_PROFILE_CONFIG="$stale_audit" sb_profile doctor claude-zai-full 2>&1)" || stale_rc=$?
+(( stale_rc == 1 )) || fail "stale audit config must keep the engine's exit code, got ${stale_rc}"
+assert_contains "$stale_out" "SB_LAUNCH_PROFILE_CONFIG=${stale_audit}, which is older than ${SB_CONFIG}"
+fresh_out="$(SB_LAUNCH_PROFILE_CONFIG="$SB_CONFIG" sb_profile doctor claude-zai-full 2>&1)" || true
+assert_not_contains "$fresh_out" "older than"
+rm -f "$SB_CONFIG"
+_switchback() {
+  print -r -- "$*"
+}
+
 refresh_plan="$(sb_profile --json accounts refresh-plan --observations-json '[]')"
 assert_contains "$refresh_plan" "--json profile accounts refresh-plan"
 assert_not_contains "$refresh_plan" "--authority"

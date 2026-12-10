@@ -4382,11 +4382,19 @@ EOF
       --config "${SB_LAUNCH_PROFILE_CONFIG:-$SB_CONFIG}"
     )
   fi
+  local rc=0
   if (( json )); then
-    _switchback --json "${command_args[@]}"
+    _switchback --json "${command_args[@]}" || rc=$?
   else
-    _switchback "${command_args[@]}"
+    _switchback "${command_args[@]}" || rc=$?
   fi
+  # A pinned audit config is a frozen copy: routes added to the gateway config
+  # later make every profile command fail with "exact route ... is not configured".
+  if (( rc )) && [[ -n "${SB_LAUNCH_PROFILE_CONFIG:-}" && "$SB_LAUNCH_PROFILE_CONFIG" != "$SB_CONFIG" \
+        && "$SB_CONFIG" -nt "$SB_LAUNCH_PROFILE_CONFIG" ]]; then
+    print -ru2 -- "sb profile: read SB_LAUNCH_PROFILE_CONFIG=${SB_LAUNCH_PROFILE_CONFIG}, which is older than ${SB_CONFIG}; a route or provider added since then is missing from it. Regenerate it through the capture owner."
+  fi
+  return $rc
 }
 
 sb_lane() {
