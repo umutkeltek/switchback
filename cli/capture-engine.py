@@ -118,7 +118,8 @@ def connections(pid):
     result = subprocess.run(['lsof', '-nP', '-a', '-p', str(pid), '-iTCP', '-FftnT'], capture_output=True, text=True)
     if result.returncode not in (0, 1):
         raise ValueError('capture liveness probe failed')
-    return [line for line in result.stdout.splitlines() if line.startswith('TST=') and line != 'TST=LISTEN']
+    ignored = {'TST=LISTEN', 'TST=CLOSED', 'TST=FIN_WAIT_2'}
+    return [line for line in result.stdout.splitlines() if line.startswith('TST=') and line not in ignored]
 
 
 def wait_quiet(label, seconds=5):

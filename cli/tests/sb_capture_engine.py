@@ -49,6 +49,13 @@ class CaptureEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'fingerprints changed'):
             self.owner.plan(self.runtime,self.generation,self.new,'b'*40,self.root/'agents')
 
+    def test_quiet_probe_ignores_closed_and_fin_wait_2(self):
+        dead = 'p71\nf10\ntIPv4\nTST=LISTEN\nf11\nTST=CLOSED\nf12\nTST=FIN_WAIT_2\n'
+        for active in ([], ['TST=ESTABLISHED', 'TST=CLOSE_WAIT', 'TST=FIN_WAIT_1', 'TST=UNKNOWN']):
+            output = subprocess.CompletedProcess([], 0, stdout=dead + '\n'.join(active))
+            with self.subTest(active=active), patch.object(self.owner.subprocess, 'run', return_value=output):
+                self.assertEqual(self.owner.connections(71), active)
+
     def test_active_clients_are_preserved_and_not_stopped(self):
         with patch.object(self.owner,'work_guard'), patch.object(self.owner,'wait_quiet',side_effect=ValueError('active connections')), patch.object(self.owner,'stop_service') as stop:
             with self.assertRaisesRegex(ValueError,'active connections'):

@@ -945,8 +945,11 @@ the available archive through governed work and keeps retention deletion
 disabled. Active segments and unavailable archives defer safely.
 
 Forward proxy CONNECT failures return `502 Bad Gateway` with a closed client
-connection; DNS and TCP establishment share a ten-second deadline. Successful
-tunnels and intercepted capture use their existing paths. Operational connection
+connection. DNS and TCP establishment share a ten-second deadline. A passthrough
+CONNECT tunnel closes after 45 minutes without data in either direction. This
+allows 15 minutes beyond the 30-minute minimum that Firebase Cloud Messaging
+recommends for push connections. A half-closed tunnel can still carry a reply.
+Operational connection
 warnings have one thirty-second budget per listener, even when hosts or client
 ports change. Each emitted warning carries the cumulative failure count and the
 number suppressed since the previous warning. This budget affects diagnostic
@@ -961,7 +964,8 @@ sb capture engine-upgrade --generation capture-example --binary /path/to/switchb
 The default prints an exact plan. `--apply --work WORK --actor ACTOR
 --expected-policy POLICY` requires that running work reservation, matching
 binary/manifest/enrollment fingerprints, and five seconds without connected
-clients. Active sessions defer the operation. The owner retains rollback files,
+clients. The check ignores sockets in LISTEN, CLOSED and FIN_WAIT_2. All other
+reported TCP states defer the operation. The owner retains rollback files,
 updates the generation's engine, manifest, backup enrollment and repair authority
 together, and restores the prior generation if the new process fails to start.
 State and archive locations stay bound to their existing generation. Install this

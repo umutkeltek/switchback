@@ -17,11 +17,13 @@ use sb_trace::TraceLog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio::time::Instant as TokioInstant;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
 use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
+use tokio_util::io::{InspectReader, InspectWriter};
 
 use crate::forward_proxy_capture::{
     capture_request_body, CaptureBodyFailure, PreparedUpload, ResponseCaptureContext,
@@ -49,6 +51,8 @@ const UPSTREAM_POOL_MAX_IDLE_PER_HOST: usize = 8;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BUFFERED_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// FCM recommends at least 30 minutes for push connections on ports 5228-5230.
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const CONNECTION_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -409,7 +413,7 @@ async fn handle_connection(state: Arc<ForwardProxyState>, mut client: TcpStream)
                 .await?;
             return Ok(());
         }
-        let mut upstream = connect_tunnel_with_deadline(
+        let upstream = connect_tunnel_with_deadline(
             &mut client,
             &authority,
             TUNNEL_CONNECT_TIMEOUT,
@@ -419,7 +423,7 @@ async fn handle_connection(state: Arc<ForwardProxyState>, mut client: TcpStream)
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+        relay_tunnel(client, upstream).await?;
         return Ok(());
     }
 
@@ -432,6 +436,34 @@ async fn handle_connection(state: Arc<ForwardProxyState>, mut client: TcpStream)
         .await
         .context("accept intercepted TLS")?;
     handle_intercepted_tls(state, tls, host).await
+}
+
+async fn relay_tunnel(client: TcpStream, upstream: TcpStream) -> std::io::Result<()> {
+    let started = TokioInstant::now();
+    let last_activity = Mutex::new(started);
+    let record_activity = |bytes: &[u8]| {
+        if !bytes.is_empty() {
+            *last_activity.lock().unwrap() = TokioInstant::now();
+        }
+    };
+    let observe =
+        |socket| InspectReader::new(InspectWriter::new(socket, record_activity), record_activity);
+    let mut client = observe(client);
+    let mut upstream = observe(upstream);
+    let relay = tokio::io::copy_bidirectional(&mut client, &mut upstream);
+    tokio::pin!(relay);
+
+    // Keep the same copy future (and its buffered bytes) when extending the deadline.
+    let mut deadline = started + TUNNEL_IDLE_TIMEOUT;
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(deadline, relay.as_mut()).await {
+            return result.map(|_| ());
+        }
+        deadline = *last_activity.lock().unwrap() + TUNNEL_IDLE_TIMEOUT;
+        if deadline <= TokioInstant::now() {
+            return Ok(());
+        }
+    }
 }
 
 async fn connect_tunnel_with_deadline<F>(
@@ -1527,18 +1559,13 @@ mod tests {
         assert!(logger.latest_events(10).unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn forward_proxy_tunnels_non_allowlisted_connect_hosts() {
+    async fn open_loopback_tunnel() -> (
+        TcpStream,
+        TcpStream,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = upstream.accept().await.unwrap();
-            let mut buf = [0_u8; 5];
-            stream.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"ping!");
-            stream.write_all(b"pong!").await.unwrap();
-        });
-
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
         let cfg = ForwardProxyConfig {
@@ -1554,11 +1581,11 @@ mod tests {
             upstream_overrides: BTreeMap::new(),
             upstream_routes: Vec::new(),
         };
-        let handle = super::spawn_forward_proxy_listener(
+        let handle = super::spawn_forward_proxy_listener_with_authority(
             cfg,
             proxy_listener,
-            std::sync::Arc::new(TraceLog::in_memory(16)),
             None,
+            crate::tap::CaptureProfileAuthority::from_entries([]).unwrap(),
         )
         .await
         .unwrap();
@@ -1582,13 +1609,97 @@ mod tests {
             String::from_utf8_lossy(&response)
         );
 
-        client.write_all(b"ping!").await.unwrap();
-        let mut echoed = [0_u8; 5];
-        client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"pong!");
+        let (peer, _) = upstream.accept().await.unwrap();
+        (client, peer, handle)
+    }
 
+    #[tokio::test]
+    async fn forward_proxy_tunnels_non_allowlisted_connect_hosts() {
+        let (mut client, mut peer, handle) = open_loopback_tunnel().await;
+        client.write_all(b"ping!").await.unwrap();
+        let mut buf = [0_u8; 5];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping!");
+        peer.write_all(b"pong!").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong!");
         handle.abort();
     }
+
+    // Advance the relay clock while keeping real loopback I/O on a running clock.
+    async fn advance_tunnel_clock(minutes: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60 * minutes)).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn silent_connect_tunnel_closes_both_sockets() {
+        let (mut client, mut peer, handle) = open_loopback_tunnel().await;
+        advance_tunnel_clock(45).await;
+        let mut buf = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .expect("idle client socket stayed open")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(2), peer.read(&mut buf))
+                .await
+                .expect("idle upstream socket stayed open")
+                .unwrap(),
+            0
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn one_way_traffic_renews_half_closed_tunnel() {
+        let (mut client, mut peer, handle) = open_loopback_tunnel().await;
+        for n in 0..2 {
+            advance_tunnel_clock(44).await;
+            client.write_u8(n).await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), peer.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                n
+            );
+        }
+        client.shutdown().await.unwrap();
+        let mut buf = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), peer.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        for n in 2..4 {
+            advance_tunnel_clock(44).await;
+            peer.write_u8(n).await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), client.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                n
+            );
+        }
+        advance_tunnel_clock(45).await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .expect("silent half-closed tunnel stayed open")
+                .unwrap(),
+            0
+        );
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn forward_proxy_enforces_revision_resolved_capture_policy() {
         let upstream = Router::new().route(
