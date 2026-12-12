@@ -2,6 +2,8 @@
 """Exercise repair after vendor updates and refusal before unowned changes."""
 import hashlib, importlib.util, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, unittest
 
+from unittest.mock import patch
+
 CLI = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("capture_repair", CLI / "capture-repair.py")
 owner = importlib.util.module_from_spec(spec)
@@ -209,7 +211,11 @@ if a[:2]==["work","advance"]:
         write(updated, "#!/usr/bin/env python3\nprint('updated fixture')\n", True)
         self.public.unlink()
         self.public.symlink_to(updated)
-        result = owner.scheduled(self.runtime)
+        with patch.object(owner.subprocess, "run", wraps=subprocess.run) as run:
+            result = owner.scheduled(self.runtime)
+        budgets = {args[0][2]: kwargs["timeout"] for args, kwargs in run.call_args_list
+                   if args and args[0][1:2] == ["work"]}
+        self.assertEqual(budgets, {"create": 300, "claim": 300, "advance": 660, "close": 900})
         self.assertTrue(result["ok"])
         self.assertTrue(result["changed"])
         commands = [json.loads(line) for line in self.calls.read_text().splitlines()]

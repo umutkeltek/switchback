@@ -441,7 +441,7 @@ def scheduled(runtime):
     if not Path(cli).is_absolute() or not os.access(cli, os.X_OK):
         raise ValueError("governed execution owner unavailable")
     def invoke(*args):
-        subprocess.run([cli, *args], check=True, timeout=300)
+        subprocess.run([cli, *args], check=True, timeout=900 if args[:2] == ("work", "close") else 300)
     invoke("work", "create", "--work-id", work_id, "--owner", actor, "--by", actor,
            "--state", "ready", "--creator-harness", "os-harness-entrypoints",
            "--creator-lane", "switchback-capture-repair", "--canonical-surface", str(runtime),
