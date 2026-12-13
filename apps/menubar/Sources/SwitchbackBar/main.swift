@@ -308,7 +308,7 @@ import ControlPresentation
     /// Opening the panel reads again when the last read is older than 20 seconds; due collectors refresh.
     private func refreshIfStale() {
         guard lastChecked.map({ Date().timeIntervalSince($0) >= 20 }) ?? true else { return }
-        startRefresh([.scheduled])
+        startRefresh([.saved, .scheduled])
     }
     @objc private func togglePanel(_ sender: Any?) {
         guard let button = item?.button else { return }
@@ -393,7 +393,11 @@ import ControlPresentation
             return
         }
         do {
-            try await read(request, executable: executable)
+            try await request.collect { step in
+                try await self.read(step, executable: executable)
+                if self.snapshot?.refresh?.state == "in_progress" { self.rebuild() }
+                return self.snapshot?.refresh?.state
+            }
             failure = nil
         } catch {
             failure = (error as? OwnerError)?.message ?? "Switchback usage response is unreadable"
@@ -404,8 +408,9 @@ import ControlPresentation
     }
     private func read(_ request: RefreshRequest, executable: URL) async throws {
         let data = try await OwnerRunner.run(request, executable: executable)
+        try Task.checkCancellation()
         snapshot = try UsageSnapshot.decode(data)
-        lastChecked = Date()
+        if snapshot?.refresh?.state != "in_progress" { lastChecked = Date() }
         notifyLimits()
     }
     /// Remembers the last notified level per account window so each crossing notifies once.

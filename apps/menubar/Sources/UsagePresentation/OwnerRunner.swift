@@ -16,6 +16,17 @@ public enum RefreshRequest: Sendable {
         case .scheduled, .forced: .saved
         }
     }
+    @MainActor public func collect(read: (RefreshRequest) async throws -> String?,
+                                   wait: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) async throws {
+        let state = try await read(self)
+        guard self != .saved, state == "in_progress" else { return }
+        for delay in [2, 4, 8, 16, 30] {
+            try await wait(delay)
+            try Task.checkCancellation()
+            if try await read(.scheduled) != "in_progress" { return }
+        }
+        throw OwnerError.timedOut
+    }
     public var arguments: [String] {
         switch self {
         case .saved: ["limits", "--json"]
