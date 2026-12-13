@@ -564,7 +564,8 @@ private struct GaugeSegmentButton: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             if seat.room == nil {
                 Text(seat.tone == .stale ? "Stale · " + chipLine : chipLine)
-                    .foregroundStyle(PanelColor.secondaryText)
+                    .fontWeight(seat.needsSignIn ? .semibold : .regular)
+                    .foregroundStyle(seat.needsSignIn ? Color.orange : seat.tone == .out ? Color.red : PanelColor.secondaryText)
                     .frame(width: 190, alignment: .leading)
             } else {
                 if seat.sessionRestarted {
