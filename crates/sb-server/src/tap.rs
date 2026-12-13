@@ -3095,15 +3095,25 @@ mod tests {
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 
+    /// How long a capture test waits for the background writer. The polls return
+    /// as soon as the events exist, so this only bounds a real failure. A fixed
+    /// 3 s failed on 2026-11-30 at a load average over 100.
+    const CAPTURE_SETTLE_DEADLINE: Duration = Duration::from_secs(120);
+
     /// Removed when the returned value goes out of scope; keep it for the whole test.
+    /// The clock alone is not unique: macOS reports whole microseconds, and two
+    /// tests with the same tag that start together then shared one folder and
+    /// one index (2 of 20 runs under load).
     fn temp_capture_root(tag: &str) -> crate::test_temp::TempRoot {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         crate::test_temp::TempRoot::new(format!(
-            "switchback-tap-bodylog-{tag}-{}-{nanos}",
-            std::process::id()
+            "switchback-tap-bodylog-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
     }
 
@@ -3258,7 +3268,7 @@ mod tests {
     }
 
     async fn drain_capture(logger: &BodyLogger) -> sb_bodylog::BodyRecord {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(CAPTURE_SETTLE_DEADLINE, async {
             loop {
                 if let Some(event) = logger
                     .events_for_request("drain-test")
@@ -3283,7 +3293,7 @@ mod tests {
         // Queue metrics can reach zero before the receiver handles disconnect
         // and performs its final seal. Wait for actual worker exit before
         // deleting the isolated archive, rather than racing that final write.
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(CAPTURE_SETTLE_DEADLINE, async {
             while !finished.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -3383,6 +3393,19 @@ mod tests {
         assert_eq!(event.metadata["transport_complete"], false);
         assert_eq!(event.metadata["capture_warning"], "upstream_stream_error");
         remove_drain_fixture(logger, root, finished).await;
+    }
+
+    fn finish_capture_worker(worker: CaptureWorker) {
+        let finished = worker.finished.clone();
+        drop(worker);
+        let deadline = std::time::Instant::now() + CAPTURE_SETTLE_DEADLINE;
+        while !finished.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture writer did not drain its queue within {CAPTURE_SETTLE_DEADLINE:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     fn wait_for_body_events(
@@ -3778,7 +3801,7 @@ mod tests {
         let logger = sb_bodylog::BodyLogger::open_existing(bodylog_config)
             .unwrap()
             .expect("tap body logger created the index");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + CAPTURE_SETTLE_DEADLINE;
         let mut events = logger.latest_events(10).unwrap();
         while events.len() < 2 && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4076,7 +4099,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(350));
         capture_lock.execute_batch("ROLLBACK").unwrap();
 
-        let timeout = std::time::Duration::from_secs(3);
+        let timeout = CAPTURE_SETTLE_DEADLINE;
         let events = wait_for_body_events(&logger, "req-retry", 1, timeout);
         assert_eq!(events.len(), 1, "an accepted capture job must not be lost");
         assert_eq!(
@@ -4134,7 +4157,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1_600));
         capture_lock.execute_batch("ROLLBACK").unwrap();
 
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = CAPTURE_SETTLE_DEADLINE;
         let events = wait_for_body_events(&logger, "req-lock-seconds", 1, timeout);
         assert_eq!(events.len(), 1, "an accepted capture job must not be lost");
         let pressure = logger.pressure_status().unwrap();
@@ -4177,7 +4200,7 @@ mod tests {
         );
         release.join().unwrap();
 
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = CAPTURE_SETTLE_DEADLINE;
         let events = wait_for_body_events(&logger, "req-lock-past-tolerance", 1, timeout);
         assert_eq!(
             events.len(),
@@ -4240,12 +4263,7 @@ mod tests {
             "metadata-only admission must happen before reserving payload bytes"
         );
 
-        let events = wait_for_body_events(
-            &logger,
-            "req-pressure-gap",
-            1,
-            std::time::Duration::from_secs(3),
-        );
+        let events = wait_for_body_events(&logger, "req-pressure-gap", 1, CAPTURE_SETTLE_DEADLINE);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].storage, "metadata_only");
         assert!(logger.read_blob(&events[0].body_sha256).is_err());
@@ -4344,18 +4362,11 @@ mod tests {
             }),
             body: vec![b'y'; 4 * 1024 * 1024],
         });
-        let metadata_events = wait_for_body_events(
-            &logger,
-            "req-profile-metadata",
-            1,
-            std::time::Duration::from_secs(3),
-        );
-        let off_events = wait_for_body_events(
-            &logger,
-            "req-profile-off",
-            1,
-            std::time::Duration::from_secs(3),
-        );
+        finish_capture_worker(worker);
+        let metadata_events =
+            wait_for_body_events(&logger, "req-profile-metadata", 1, CAPTURE_SETTLE_DEADLINE);
+        let off_events =
+            wait_for_body_events(&logger, "req-profile-off", 1, CAPTURE_SETTLE_DEADLINE);
         assert_eq!(metadata_events.len(), 1);
         assert_eq!(metadata_events[0].storage, "archive_segment");
         assert_eq!(
@@ -4461,7 +4472,7 @@ mod tests {
         ));
         write_websocket_capture(capture, 101);
 
-        let events = wait_for_body_events(&logger, "req-ws-large", 3, Duration::from_secs(15));
+        let events = wait_for_body_events(&logger, "req-ws-large", 3, CAPTURE_SETTLE_DEADLINE);
         assert_eq!(events.len(), 3);
         let inbound = events
             .iter()
@@ -4517,7 +4528,7 @@ mod tests {
         }
         write_websocket_capture(capture, 101);
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + CAPTURE_SETTLE_DEADLINE;
         let events = loop {
             match logger.events_for_request("req-ws-chunk") {
                 Ok(events) if events.len() >= 2 || std::time::Instant::now() >= deadline => {
@@ -4793,7 +4804,7 @@ mod tests {
             assert_eq!(received, 19_361_818);
             assert_eq!(format!("{:x}", hash.finalize()), expected_hash);
             let logger = BodyLogger::open_existing(config).unwrap().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + CAPTURE_SETTLE_DEADLINE;
             let events = loop {
                 let events = logger.latest_events(10).unwrap();
                 if events.len() == 2 || Instant::now() >= deadline {
@@ -5318,7 +5329,7 @@ mod tests {
         let logger = sb_bodylog::BodyLogger::open_existing(bodylog_config)
             .unwrap()
             .expect("tap body logger created the WebSocket index");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + CAPTURE_SETTLE_DEADLINE;
         let mut events = logger.latest_events(10).unwrap();
         while events.len() < 3 && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
