@@ -13,9 +13,10 @@ public enum GaugeLayout {
     // Heights, in points, of the parts the view draws at fixed sizes.
     public static let header = 48.0, footer = 30.0, searchBar = 40.0
     public static let hero = 70.0, sectionTitle = 20.0, sectionGap = 14.0
-    public static let segmentBar = 24.0, modelBar = 4.0, modelBarGap = 2.0
+    public static let seatRow = 30.0
+    public static let segmentBar = 6.0, modelBar = 4.0, modelBarGap = 2.0
     /// Name, number and reset chip under each segment.
-    public static let labels = 46.0
+    public static let labels = 68.0
     public static let legend = 16.0
     /// The quiet line naming plans with no reading.
     public static let noReadingLine = 16.0
@@ -45,8 +46,23 @@ public enum GaugeLayout {
     public static func rowHeight(modelBar hasModel: Bool) -> Double {
         segmentBar + (hasModel ? modelBarGap + modelBar : 0) + 4 + labels
     }
+    public static func panelRows(_ section: DirectionSection) -> [[SeatGlyph]] {
+        let seats = section.seats
+        if section.id == "claude" { return seats.map { [$0] } }
+        let quotas = seats.prefix { $0.tone != .balance }
+        let balances = seats.dropFirst(quotas.count)
+        if seats.count > maxColumns, (1...maxColumns).contains(quotas.count),
+           (1...maxColumns).contains(balances.count), balances.allSatisfy({ $0.tone == .balance }) {
+            return [Array(quotas), Array(balances)]
+        }
+        return rows(seats)
+    }
+
     public static func sectionHeight(_ section: DirectionSection) -> Double {
-        let count = Double(max(1, rows(section.seats).count))
+        if section.id == "claude" {
+            return sectionTitle + Double(section.seats.count) * seatRow + (section.legend == nil ? 0 : legend)
+        }
+        let count = Double(max(1, panelRows(section).count))
         return sectionTitle + count * rowHeight(modelBar: section.hasModelBar) + (count - 1) * rowGap
             + (section.legend == nil ? 0 : legend)
     }

@@ -239,7 +239,7 @@ import ControlPresentation
                       "open_shortcut": GlobalShortcut.shared.registered?.title ?? ShortcutChoice.off,
                       "open_shortcut_registered": shortcutRegistered,
                       "panel_anchor": anchor?.isVisible == true ? "screen" : "status-item",
-                      "panel_width": PanelMetrics.width, "ui_revision": "compact-5-gauge",
+                      "panel_width": PanelMetrics.width, "ui_revision": "compact-6-gauge",
                       "panel_open": popover?.isShown ?? false,
                       "outside_click_monitor_active": dismissal.isMonitoring,
                       "outside_dismissals": outsideDismissals, "ui": "account-panel",
@@ -438,7 +438,12 @@ import ControlPresentation
     let snapshot = try UsageSnapshot.decode(data)
     let state = UsagePanelState()
     state.presentation = Presenter.panel(snapshot, pins: Set(snapshot.accounts.map(\.key)))
-    state.checkedText = "Checked just now"
+    state.canOpenWindow = true
+    state.busy = snapshot.refresh?.state == "in_progress"
+    if let generated = UsageTime.parse(snapshot.generatedAt) {
+        let minutes = max(0, Int(Date().timeIntervalSince(generated) / 60))
+        state.checkedText = minutes == 0 ? "Checked just now" : "Checked \(minutes)m ago"
+    }
     state.selectedProvider = provider
     state.style = style
     state.openSeat = openSeat

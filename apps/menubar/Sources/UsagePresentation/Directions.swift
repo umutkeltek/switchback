@@ -70,6 +70,15 @@ public struct SeatGlyph: Codable, Sendable, Identifiable {
     public var lastRoom: Double? = nil
     /// The reading is at least `clockAfter` old: the segment carries a small clock mark.
     public var clock = false
+    public var sampleAge: String?
+    public var sessionRestarted = false
+    public var checkFailed = false
+
+    public var gaugeValue: String {
+        if tone == .balance { return roomText }
+        if tone == .stale { return "Stale" }
+        return room == nil ? "—" : roomText + "%"
+    }
     /// Why a partial seat is partial, for example "weekly only" when it has no 5-hour reading.
     public var partialNote: String? = nil
 
@@ -173,6 +182,9 @@ public struct DirectionPresentation: Codable, Sendable {
     }
     /// Every seat, in drawing order: keyboard navigation follows it.
     public var seats: [SeatGlyph] { sections.flatMap(\.seats) }
+    public var reportingCount: Int {
+        seats.filter { $0.room != nil || $0.tone == .balance }.count
+    }
 }
 
 extension Presenter {
@@ -221,6 +233,7 @@ extension Presenter {
         case "minimax": "MiniMax"
         case "deepseek": "DeepSeek"
         case "neuralwatt": "Neural"
+        case "openai-api": "OpenAI API"
         case "openrouter": "OpenR."
         case "opencodego": "Go"
         case "opencodezen": "Zen"
@@ -494,6 +507,11 @@ extension Presenter {
                               // A 5-hour reset gives room back only to an account that is not out for longer.
                               sessionResetSeconds: glance.status == .ready ? seconds(ledger.session?.resetIn) : nil,
                               balanceEmpty: balanceEmpty, best: best, spoken: spoken, detail: lines.joined(separator: "\n"))
+        if let seconds = account.ageSeconds, seconds >= -30 {
+            glyph.sampleAge = seconds < 60 ? "now" : duration(seconds)
+        }
+        glyph.sessionRestarted = ledger.session?.restarted == true
+        glyph.checkFailed = account.directCheckFailed || account.notice == "Refresh unavailable"
         glyph.lastRoom = lastRoom
         glyph.partialNote = partialNote
         // One clock mark only: a muted old tile already has the clock beside its name.

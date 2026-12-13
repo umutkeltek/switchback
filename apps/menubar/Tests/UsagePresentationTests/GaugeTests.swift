@@ -260,3 +260,56 @@ func textWidth(_ text: String, size: Double, weight: NSFont.Weight, rounded: Boo
     #expect(seat.spoken.contains("47 percent left, weekly only, interval unknown"))
     #expect(!seat.spoken.contains("5-hour"))
 }
+
+@Test func gaugeSeparatesCapacityFromAgeAndMissingAccounts() throws {
+    let seats = [gaugeSeat("seat1", fiveHour: nil, weekly: 38, sample: -175),
+                 gaugeSeat("seat2", fiveHour: 88, weekly: 73, sample: -5),
+                 gaugeSeat("seat3", fiveHour: 40, weekly: 55, sample: -960)]
+    let stale = account("old", provider: "expired", windows: [window(sample: -960)], sample: -960, error: "source_error")
+    let zero = account("balance", provider: "prepaid", windows: [], balances: [["kind": "prepaid", "balance": 0, "currencyCode": "USD"]])
+    let missing = account("empty", provider: "otherplan", windows: [])
+    let data = try snapshot(seats + [stale, zero, missing])
+    let panel = Presenter.panel(data, now: instant)
+    let view = Presenter.directions(panel)
+    #expect(panel.accountCount == 6)
+    #expect(view.reportingCount == 3)
+    #expect(view.noReading?.ids == ["otherplan:empty"])
+    let partial = try #require(view.seats.first { $0.id == "claude:seat1" })
+    #expect(partial.sampleAge == "2m")
+    #expect(partial.session == nil && partial.weekly == 0.38)
+    #expect(view.best?.sampleAge == "now")
+    #expect(view.best?.gaugeValue == "73%")
+    let expired = try #require(view.seats.first { $0.provider == "expired" })
+    #expect(expired.gaugeValue == "Stale" && expired.checkFailed)
+    #expect(expired.lastRoom == 0.8 && expired.room == nil)
+    #expect(view.seats.first { $0.provider == "prepaid" }?.gaugeValue == "$0.00")
+}
+
+@Test func gaugeColumnMatchesANewFiveHourWindow() throws {
+    let data = try snapshot([gaugeSeat("seat1", fiveHour: 3, weekly: 61, fiveHourReset: -10)])
+    let seat = try #require(Presenter.directions(Presenter.panel(data, now: instant)).seats.first)
+    #expect(seat.session == nil && seat.sessionRestarted && seat.weekly == 0.61)
+    #expect(seat.gaugeValue == "61%")
+}
+
+@Test func gaugeFitsFiveSeatsAndSixPlansWithoutScrolling() throws {
+    let seats = (1...5).map { gaugeSeat("seat" + String($0), fiveHour: 88, weekly: 60) }
+    let plans = eightOtherPlans()
+    let data = try snapshot(seats + plans.accounts + [account("solo", provider: "another")], coverage: plans.coverage)
+    let view = Presenter.directions(Presenter.panel(data, now: instant))
+    #expect(view.seats.count == 11)
+    #expect(GaugeLayout.height(view, searching: false, detail: nil, showBest: true) <= 600)
+}
+
+@Test func gaugeKeepsTheQuotaRowStableWhenABalanceArrives() throws {
+    let plans = eightOtherPlans()
+    let credits = ["vendor1", "vendor2"].map {
+        account("solo", provider: $0, windows: [], balances: [["kind": "prepaid", "balance": 5, "currencyCode": "USD"]])
+    }
+    let data = try snapshot(plans.accounts + credits)
+    let view = Presenter.directions(Presenter.panel(data, now: instant))
+    let rows = GaugeLayout.panelRows(try #require(view.sections.first))
+    #expect(rows.map(\.count) == [3, 4])
+    #expect(rows.flatMap { $0 }.map(\.id) == view.seats.map(\.id))
+    #expect(rows.last?.allSatisfy { $0.tone == .balance } == true)
+}

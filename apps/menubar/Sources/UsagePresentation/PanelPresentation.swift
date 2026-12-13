@@ -29,6 +29,7 @@ public struct QuotaRow: Codable, Sendable {
     /// What was left at the last reading when it no longer counts (for example too old); nil otherwise.
     /// Shown muted, never used as room.
     public var lastFraction: Double? = nil
+    public var restarted = false
     public var accessibilityText: String {
         [title, qualifier, state.spoken,
          state == .unavailable ? lastReading ?? "Usage unknown" : valueText + " remaining",
@@ -225,6 +226,7 @@ extension Presenter {
                         resetText: reset(window, now: now), sampleText: age(window.sampledAt, now: now),
                         lastReading: !good ? percent(left).map { (estimate ? "Last estimate: " : "Last reading: ") + $0 + " remaining" } : nil,
                         lane: lane(window), resetIn: resetIn(window, now: now), generation: isGeneration(window))
+                    row.restarted = !good && !estimate && fiveHourResetPassed(window, account: account, snapshotFresh: fresh, now: now)
                     if !good && !estimate && percent(left) != nil, let left { row.lastFraction = left / 100 }
                     return row
                 }
@@ -252,7 +254,7 @@ extension Presenter {
                 let trusted = validAccount(account, snapshotFresh: fresh, now: now)
                 if account.enabled == false { notice = "Disabled" }
                 else if account.reloginRequired == true ||
-                        account.refreshError.map { signInErrors.contains($0) && $0 != "identity_mismatch" } == true {
+                        account.refreshError.map({ signInErrors.contains($0) && $0 != "identity_mismatch" }) == true {
                     notice = "Sign in needed"
                 }
                 // Switchback could not tell which account is signed in: the reading is hidden, but nothing says it changed.

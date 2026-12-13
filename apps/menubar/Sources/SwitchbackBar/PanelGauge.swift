@@ -39,9 +39,21 @@ struct DirectionPanelView: View {
                         }
                         ForEach(data.sections) { section in
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(PanelColor.secondaryText)
-                                    .frame(height: GaugeLayout.sectionTitle, alignment: .topLeading)
-                                    .accessibilityAddTraits(.isHeader)
+                                HStack(spacing: 0) {
+                                    Text(section.title).font(.system(size: 12, weight: .semibold))
+                                    Spacer(minLength: 0)
+                                    if state.style == .gauge && section.id == "claude" {
+                                        Text("5-hour").frame(width: 60)
+                                        Text("Weekly").frame(width: 60)
+                                        Text("Resets in").frame(width: 70, alignment: .trailing)
+                                            .help("When the tighter limit resets")
+                                        Text("Age").frame(width: 44, alignment: .trailing)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .font(.system(size: 10, weight: .medium)).foregroundStyle(PanelColor.secondaryText)
+                                .frame(height: GaugeLayout.sectionTitle, alignment: .topLeading)
+                                .accessibilityAddTraits(.isHeader)
                                 switch state.style {
                                 case .rings: RingGrid(seats: section.seats)
                                 case .strip: GlanceStrip(seats: section.seats)
@@ -70,7 +82,7 @@ struct DirectionPanelView: View {
                 }
             }
             PanelRule()
-            footer
+            footer(data)
         }
         .frame(width: width, height: fillsHeight ? nil : state.preferredHeight)
         .frame(maxHeight: fillsHeight ? .infinity : nil)
@@ -99,7 +111,7 @@ struct DirectionPanelView: View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.triangle.swap").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
-            Text("Limits").font(.system(size: 13, weight: .semibold))
+            Text("Limits left").font(.system(size: 13, weight: .semibold))
             if let filter = state.filterTitle {
                 Text("· " + filter).font(.system(size: 12)).foregroundStyle(PanelColor.secondaryText).lineLimit(1)
             }
@@ -159,8 +171,10 @@ struct DirectionPanelView: View {
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(PanelColor.hairline, lineWidth: 1 / displayScale))
     }
-    private var footer: some View {
-        HStack(spacing: 5) {
+    private func footer(_ data: DirectionPresentation) -> some View {
+        let total = state.visibleProviders.reduce(0) { $0 + $1.accounts.count }
+        let reporting = data.reportingCount
+        return HStack(spacing: 5) {
             if state.failure != nil {
                 // A failed refresh hides nothing: the numbers above are judged by their own sample times.
                 Image(systemName: "exclamationmark.circle").font(.system(size: 10)).foregroundStyle(Color.orange)
@@ -173,10 +187,12 @@ struct DirectionPanelView: View {
                 // A check that ran is not a reading that arrived: old readings say their age, with an orange dot.
                 let line = Presenter.footer(checked: state.checkedText,
                                             readingsAgeSeconds: state.presentation.readingsAgeSeconds, busy: state.busy)
-                Circle().fill(state.busy || line.old ? Color.orange : Color.secondary.opacity(0.45)).frame(width: 5, height: 5)
+                Circle().fill(state.busy || line.old || reporting < total ? Color.orange : Color.secondary.opacity(0.45)).frame(width: 5, height: 5)
                     .accessibilityHidden(true)
-                Text(line.text)
-                    .font(.system(size: 10)).foregroundStyle(PanelColor.secondaryText).lineLimit(1)
+                let count = total > 0 && !line.old && !state.busy ? "\(reporting) of \(total) reporting · " : ""
+                Text(count + line.text)
+                    .font(.system(size: 11)).foregroundStyle(PanelColor.secondaryText).lineLimit(1)
+                    .help("Accounts with a current limit or balance. A dash means that window has no reading.")
             }
             Spacer()
             PanelOptionsMenu(state: state)
@@ -201,25 +217,40 @@ struct DirectionPanelView: View {
     // MARK: Gauge
 
     @ViewBuilder private func gauge(_ section: DirectionSection, all: [SeatGlyph]) -> some View {
-        let columns = GaugeLayout.columns(section.seats.count)
-        VStack(alignment: .leading, spacing: GaugeLayout.rowGap) {
-            ForEach(Array(GaugeLayout.rows(section.seats).enumerated()), id: \.offset) { _, row in
-                HStack(spacing: GaugeLayout.segmentGap) {
-                    ForEach(row) { seat in
-                        GaugeSegmentButton(seat: seat, modelBar: section.hasModelBar, selected: state.openSeat == seat.id,
-                                           focused: focusedSeat == seat.id, openable: state.canOpen(seat.id)) { toggle(seat.id) }
-                            .frame(maxWidth: .infinity)
-                            .focused($focusedSeat, equals: seat.id)
-                            .onKeyPress(.return) { toggle(seat.id); return .handled }
-                            .onKeyPress(.leftArrow) { move(from: seat.id, by: -1, in: all); return .handled }
-                            .onKeyPress(.rightArrow) { move(from: seat.id, by: 1, in: all); return .handled }
-                            .onKeyPress(.upArrow) { move(from: seat.id, by: -columns, in: all); return .handled }
-                            .onKeyPress(.downArrow) { move(from: seat.id, by: columns, in: all); return .handled }
+        let table = section.id == "claude"
+        let rows = GaugeLayout.panelRows(section)
+        let columns = rows.first?.count ?? 1
+        VStack(alignment: .leading, spacing: table ? 0 : GaugeLayout.rowGap) {
+            VStack(spacing: table ? 0 : GaugeLayout.rowGap) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    HStack(spacing: GaugeLayout.segmentGap) {
+                        ForEach(row) { seat in
+                            GaugeSegmentButton(seat: seat, table: table, modelBar: section.hasModelBar,
+                                               selected: state.openSeat == seat.id, focused: focusedSeat == seat.id,
+                                               openable: state.canOpen(seat.id)) { toggle(seat.id) }
+                                .frame(maxWidth: .infinity)
+                                .focused($focusedSeat, equals: seat.id)
+                                .onKeyPress(.return) { toggle(seat.id); return .handled }
+                                .onKeyPress(.leftArrow) { move(from: seat.id, by: -1, in: all); return .handled }
+                                .onKeyPress(.rightArrow) { move(from: seat.id, by: 1, in: all); return .handled }
+                                .onKeyPress(.upArrow) {
+                                    if index > 0, let offset = row.firstIndex(where: { $0.id == seat.id }) {
+                                        let above = rows[index - 1]
+                                        focusedSeat = above[min(offset, above.count - 1)].id
+                                    } else {
+                                        move(from: seat.id, by: -columns, in: all)
+                                    }
+                                    return .handled
+                                }
+                                .onKeyPress(.downArrow) { move(from: seat.id, by: row.count, in: all); return .handled }
+                        }
+                        if row.count < columns && index > 0 && row.first?.tone != .balance {
+                            ForEach(row.count..<columns, id: \.self) { _ in Color.clear.frame(maxWidth: .infinity, maxHeight: 1) }
+                        }
                     }
-                    // Empty columns keep every segment in the group the same width.
-                    ForEach(row.count..<columns, id: \.self) { _ in Color.clear.frame(maxWidth: .infinity, maxHeight: 1) }
                 }
             }
+            .background(table ? PanelColor.card : Color.clear, in: RoundedRectangle(cornerRadius: 9))
             if let legend = section.legend { GaugeLegend(model: legend, spoken: section.legendSpoken ?? legend) }
         }
     }
@@ -266,19 +297,19 @@ struct BestNowCard: View {
                 }
                 .frame(width: style == .rings ? 48 : 30, height: 48)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Use now").font(.system(size: 10, weight: .medium)).foregroundStyle(PanelColor.secondaryText)
+                    Text("Most room now").font(.system(size: 11, weight: .medium)).foregroundStyle(PanelColor.secondaryText)
                     // A long name gives way in the middle; the number never does.
                     Text(best.name).font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 4) {
                         if let note = best.partialNote { Text(note).foregroundStyle(PanelColor.secondaryText).fixedSize() }
                         if let chip = best.chip { Text((best.partialNote == nil ? "" : "· ") + chip) }
-                        if let age = best.age { Text("· " + age).foregroundStyle(.tertiary) }
+                        if let age = best.age { Text("· " + age).foregroundStyle(PanelColor.secondaryText) }
                     }
                     .font(.system(size: 10)).foregroundStyle(PanelColor.secondaryText).monospacedDigit().lineLimit(1)
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 4)
-                if let pick = picks.first {
+                if let pick = picks.first(where: { $0.backText != nil || $0.seat != nil && $0.roomText != "—" }) {
                     VStack(alignment: .trailing, spacing: 1) {
                         Text("For " + pick.model).font(.system(size: 10, weight: .semibold)).foregroundStyle(modelTint)
                         if pick.sameAsBest {
@@ -468,6 +499,7 @@ struct VerticalFuel: View {
 /// limit, then its name with a state symbol, the number left and the reset chip.
 private struct GaugeSegmentButton: View {
     let seat: SeatGlyph
+    let table: Bool
     let modelBar: Bool
     let selected: Bool
     let focused: Bool
@@ -477,56 +509,123 @@ private struct GaugeSegmentButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var symbol: String { seat.symbol }
-    private var symbolColor: Color { seat.needsSignIn ? .orange : seat.tone.color }
+    private var symbol: String { seat.checkFailed ? "exclamationmark.triangle.fill" : seat.symbol }
+    private var symbolColor: Color { seat.needsSignIn || seat.checkFailed ? .orange : seat.tone.color }
     private var numberIsMuted: Bool { seat.room == nil && ![.out, .balance].contains(seat.tone) }
     private var chipLine: String {
         switch seat.tone {
-        case .balance: "prepaid"
+        case .balance: "Prepaid"
+        case .stale: seat.checkFailed ? "Refresh failed" : "Too old to use"
         default: seat.chip ?? " "
         }
     }
 
+    private var age: String { seat.sampleAge ?? "—" }
+    private var reset: String {
+        guard let chip = seat.chip, seat.resetSeconds != nil else { return "—" }
+        return chip.replacingOccurrences(of: "↻ ", with: "").replacingOccurrences(of: "back ", with: "")
+    }
+
+    private func percent(_ value: Double?) -> String {
+        value.map { String(format: "%.0f percent left", $0 * 100) } ?? "unknown"
+    }
+
+    private func meter(_ value: Double?, lane: QuotaLane) -> some View {
+        VStack(spacing: 2) {
+            Text(value.map { String(format: "%.0f%%", $0 * 100) } ?? "—")
+                .font(.system(size: 12, weight: seat.roomLane == lane ? .semibold : .regular)).monospacedDigit()
+                .foregroundStyle(value == nil ? PanelColor.secondaryText : Color.primary)
+            if let value {
+                GeometryReader { proxy in
+                    Capsule().fill(Color.primary.opacity(contrast == .increased ? 0.22 : 0.10))
+                    Capsule().fill(Presenter.tone(room: value).color)
+                        .frame(width: proxy.size.width * max(0, min(1, value)))
+                }
+                .frame(width: 42, height: 3)
+            } else {
+                Color.clear.frame(height: 3)
+            }
+        }
+        .frame(width: 60)
+    }
+
+    private var quotaRow: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: seat.best && !seat.checkFailed ? "star.fill" : symbol)
+                        .foregroundStyle(seat.best && !seat.checkFailed ? Color.accentColor : symbolColor)
+                        .font(.system(size: 10))
+                    Text(seat.name).font(.system(size: 12, weight: seat.best ? .semibold : .medium))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                if modelBar { ModelBar(left: seat.modelLeft).frame(height: 3).padding(.trailing, 8) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if seat.room == nil {
+                Text(seat.tone == .stale ? "Stale · " + chipLine : chipLine)
+                    .foregroundStyle(PanelColor.secondaryText)
+                    .frame(width: 190, alignment: .leading)
+            } else {
+                if seat.sessionRestarted {
+                    Text("Reset").foregroundStyle(PanelColor.secondaryText).frame(width: 60)
+                } else {
+                    meter(seat.session, lane: .session)
+                }
+                meter(seat.weekly, lane: .weekly)
+                Text(reset)
+                    .font(.system(size: 11)).minimumScaleFactor(0.8)
+                    .frame(width: 70, alignment: .trailing)
+            }
+            Text(age).foregroundStyle(PanelColor.secondaryText).minimumScaleFactor(0.8)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .lineLimit(1).font(.system(size: 10)).monospacedDigit()
+        .padding(.horizontal, 8).frame(height: GaugeLayout.seatRow)
+        .background(seat.best ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var plan: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Image(systemName: symbol).font(.system(size: 9)).foregroundStyle(symbolColor)
+                ViewThatFits(in: .horizontal) {
+                    if seat.name.hasSuffix(".") || seat.name == "Neural" { Text(seat.title).fixedSize() }
+                    Text(seat.name).minimumScaleFactor(0.8)
+                }
+                .font(.system(size: 11, weight: .medium)).lineLimit(1)
+            }
+            Text(seat.gaugeValue)
+                .font(.system(size: seat.tone == .balance ? GaugeLayout.balanceFont : GaugeLayout.numberFont,
+                              weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                .foregroundStyle(numberIsMuted ? PanelColor.secondaryText : Color.primary)
+                .frame(height: 18)
+            if seat.room != nil {
+                GaugeBar(seat: seat, selected: selected).frame(height: GaugeLayout.segmentBar)
+            }
+            if modelBar { ModelBar(left: seat.modelLeft).frame(height: GaugeLayout.modelBar) }
+            Text(chipLine).font(.system(size: 10, weight: seat.needsSignIn ? .semibold : .regular))
+                .foregroundStyle(seat.tone == .out ? Color.red : PanelColor.secondaryText)
+            if let sample = seat.sampleAge {
+                Text(sample == "now" ? "Just now" : sample + " ago")
+                    .font(.system(size: 10)).foregroundStyle(PanelColor.secondaryText)
+            }
+        }
+        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+        .padding(.horizontal, 6).frame(maxWidth: .infinity)
+        .frame(height: GaugeLayout.rowHeight(modelBar: modelBar))
+        .background(PanelColor.card, in: RoundedRectangle(cornerRadius: 8))
+    }
+
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 0) {
-                GaugeBar(seat: seat, selected: selected).frame(height: GaugeLayout.segmentBar)
-                    .overlay(alignment: .topTrailing) {
-                        // A reading at least 20 minutes old: a small clock mark; the age is under the number and in the tooltip.
-                        if seat.clock {
-                            Image(systemName: "clock.fill").font(.system(size: 7, weight: .bold))
-                                .foregroundStyle(PanelColor.secondaryText)
-                                .padding(1.5).background(PanelColor.canvas, in: Circle())
-                                .offset(x: 3, y: -3)
-                        }
-                    }
-                if modelBar {
-                    ModelBar(left: seat.modelLeft)
-                        .frame(height: GaugeLayout.modelBar).padding(.top, GaugeLayout.modelBarGap)
-                }
-                VStack(spacing: 1) {
-                    HStack(spacing: 2) {
-                        Image(systemName: symbol).font(.system(size: 8, weight: .bold)).foregroundStyle(symbolColor)
-                        Text(seat.name).font(.system(size: 10, weight: seat.best ? .semibold : .medium)).lineLimit(1)
-                    }
-                    .frame(height: 13)
-                    Text(seat.tone == .balance ? (seat.chip ?? "—") : seat.roomText)
-                        .font(.system(size: seat.tone == .balance ? GaugeLayout.balanceFont : GaugeLayout.numberFont,
-                                      weight: .semibold, design: .rounded))
-                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                        .foregroundStyle(numberIsMuted ? PanelColor.secondaryText : Color.primary)
-                        .frame(height: 18)
-                    Text(chipLine).lineLimit(1).fixedSize()
-                    .font(.system(size: 9, weight: seat.needsSignIn ? .semibold : .regular)).monospacedDigit()
-                    .foregroundStyle(seat.tone == .out ? Color.red : seat.needsSignIn ? Color.orange : PanelColor.secondaryText)
-                    .frame(height: 12)
-                }
-                .padding(.top, 4)
-                .frame(height: GaugeLayout.labels + 4, alignment: .top)
+            Group {
+                if table { quotaRow } else { plan }
             }
             .frame(maxWidth: .infinity)
-            .background((hovered || selected) && openable ? Color.primary.opacity(selected ? 0.07 : 0.04) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 7).fill((hovered || selected) && openable
+                ? Color.primary.opacity(selected ? 0.07 : 0.04) : Color.clear).allowsHitTesting(false))
             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 2))
             .contentShape(Rectangle())
         }
@@ -535,7 +634,8 @@ private struct GaugeSegmentButton: View {
         .animation(reduceMotion ? nil : PanelMotion.feedback, value: hovered)
         .help(seat.detail)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(seat.spoken)
+        .accessibilityLabel(seat.spoken + (table ? ". Five-hour " + (seat.sessionRestarted ? "reset" : percent(seat.session)) + ", weekly " + percent(seat.weekly) : "")
+                            + (seat.checkFailed ? ". Last refresh failed." : ""))
         .accessibilityHint(openable ? (selected ? "Hides details" : "Shows every limit and the menu bar pin") : "")
         .accessibilityAddTraits(openable ? [.isButton] : [])
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -548,14 +648,7 @@ private struct GaugeBar: View {
     let seat: SeatGlyph
     let selected: Bool
     @Environment(\.colorSchemeContrast) private var contrast
-    private var fill: Double? {
-        switch seat.tone {
-        case .balance: seat.balanceEmpty ? 0 : 1
-        case .out: nil
-        default: seat.room
-        }
-    }
-    private var dashed: Bool { seat.partial || (seat.room == nil && ![.out, .balance].contains(seat.tone)) }
+    private var fill: Double? { seat.tone == .out ? nil : seat.room }
     var body: some View {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
@@ -566,14 +659,10 @@ private struct GaugeBar: View {
                     RoundedRectangle(cornerRadius: 4).fill(seat.tone.color.opacity(seat.partial ? 0.6 : 1))
                         .frame(width: max(4, geometry.size.width * min(1, fill)))
                 }
-                if seat.tone == .out {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Color.red)
-                        .frame(maxWidth: .infinity)
-                }
             }
         }
         .overlay {
-            if dashed {
+            if seat.partial {
                 RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(contrast == .increased ? 0.9 : 0.5),
                                                                 style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
             }
