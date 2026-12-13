@@ -89,6 +89,18 @@ const TAP_CAPTURE_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const TAP_CAPTURE_PRESSURE_FAILURES_TO_DEGRADE: u32 = 3;
 const TAP_CAPTURE_IDLE_SEAL_INTERVAL: Duration = Duration::from_secs(30);
 const TAP_CAPTURE_MAINTENANCE_TICK: Duration = Duration::from_secs(1);
+// A bridged WebSocket whose upstream has been silent this long gets a ping. A
+// dead path (a VPN switched off, a dropped Wi-Fi) answers nothing, so after the
+// pong deadline the tap closes the client side and the client reconnects at once
+// instead of waiting out its own multi-minute stream idle timeout.
+const TAP_WS_LIVENESS: WsLiveness = WsLiveness {
+    ping_after: Duration::from_secs(15),
+    pong_deadline: Duration::from_secs(30),
+    tick: Duration::from_secs(1),
+};
+const TAP_WS_LIVENESS_PAYLOAD: &[u8] = b"switchback-tap-liveness";
+const TAP_WS_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const TAP_WS_UNRESPONSIVE_WARNING: &str = "websocket_upstream_unresponsive";
 pub(crate) const ACCOUNT_CAPTURE_CAPABILITY_PATH: &str =
     "/.well-known/switchback/native-account-capture";
 
@@ -1927,9 +1939,35 @@ async fn forward_websocket(
         .map(ToOwned::to_owned)
         .collect();
 
-    let (upstream_socket, _) = match connect_async(upstream_request).await {
-        Ok(upstream) => upstream,
-        Err(err) => {
+    let connected = tokio::time::timeout(
+        TAP_WS_UPSTREAM_CONNECT_TIMEOUT,
+        connect_async(upstream_request),
+    )
+    .await;
+    let (upstream_socket, _) = match connected {
+        Ok(Ok(upstream)) => upstream,
+        Err(_) => {
+            record_trace(
+                &st,
+                TapTraceInput {
+                    request_id: &request_id,
+                    inbound_model: "",
+                    streamed: true,
+                    status: 504,
+                    started,
+                    ok: false,
+                    warning: Some("websocket_upstream_connect_timeout".to_string()),
+                    native_execution: native_execution.clone(),
+                },
+            );
+            tracing::warn!(tap = %st.id, host = %st.upstream_host, "tap websocket upstream connect timed out");
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "tap websocket upstream connect timed out",
+            )
+                .into_response();
+        }
+        Ok(Err(err)) => {
             record_trace(
                 &st,
                 TapTraceInput {
@@ -2031,8 +2069,11 @@ async fn bridge_websockets(
     trace_finalize: TapWebSocketTraceFinalize,
     capture_finalize: Option<Arc<Mutex<WebSocketCapture>>>,
 ) {
-    let (mut client_tx, mut client_rx) = client_socket.split();
-    let (mut upstream_tx, mut upstream_rx) = upstream_socket.split();
+    let (client_tx, mut client_rx) = client_socket.split();
+    let (upstream_tx, mut upstream_rx) = upstream_socket.split();
+    let client_tx = Arc::new(tokio::sync::Mutex::new(client_tx));
+    let upstream_tx = Arc::new(tokio::sync::Mutex::new(upstream_tx));
+    let last_upstream_frame = Arc::new(Mutex::new(Instant::now()));
     let client_capture = capture_finalize.clone();
     let upstream_capture = capture_finalize.clone();
     let client_observation = trace_finalize.observation.clone();
@@ -2056,7 +2097,7 @@ async fn bridge_websockets(
                         continue;
                     };
                     let closing = message.is_close();
-                    if upstream_tx.send(message).await.is_err() {
+                    if upstream_tx.lock().await.send(message).await.is_err() {
                         return Some("websocket_upstream_send_failed".to_string());
                     }
                     if closing {
@@ -2078,6 +2119,13 @@ async fn bridge_websockets(
         loop {
             match upstream_rx.next().await {
                 Some(Ok(message)) => {
+                    if let Ok(mut last) = last_upstream_frame.lock() {
+                        *last = Instant::now();
+                    }
+                    if matches!(&message, TungsteniteMessage::Pong(payload) if payload.as_ref() == TAP_WS_LIVENESS_PAYLOAD)
+                    {
+                        continue;
+                    }
                     let warning = tungstenite_close_warning("websocket_upstream_closed", &message);
                     if let Some(capture) = upstream_capture.as_ref() {
                         if let Ok(mut capture) = capture.lock() {
@@ -2088,7 +2136,7 @@ async fn bridge_websockets(
                         continue;
                     };
                     let closing = matches!(message, AxumWsMessage::Close(_));
-                    if client_tx.send(message).await.is_err() {
+                    if client_tx.lock().await.send(message).await.is_err() {
                         return Some("websocket_client_send_failed".to_string());
                     }
                     if closing {
@@ -2106,16 +2154,88 @@ async fn bridge_websockets(
         }
     };
 
+    let liveness_upstream = upstream_tx.clone();
+    let liveness =
+        watch_upstream_liveness(last_upstream_frame.clone(), TAP_WS_LIVENESS, move || {
+            let upstream_tx = liveness_upstream.clone();
+            async move {
+                upstream_tx
+                    .lock()
+                    .await
+                    .send(TungsteniteMessage::Ping(
+                        TAP_WS_LIVENESS_PAYLOAD.to_vec().into(),
+                    ))
+                    .await
+                    .is_ok()
+            }
+        });
+
     let warning = tokio::select! {
         warning = client_to_upstream => warning,
         warning = upstream_to_client => warning,
+        warning = liveness => Some(warning),
     };
+    if warning.as_deref() == Some(TAP_WS_UNRESPONSIVE_WARNING) {
+        tracing::warn!(tap = %trace_finalize.st.id, host = %trace_finalize.st.upstream_host, "tap websocket upstream stopped answering; closing the client so it reconnects");
+        let close = AxumWsMessage::Close(Some(AxumCloseFrame {
+            code: 1011,
+            reason: "switchback tap: upstream stopped answering".into(),
+        }));
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            client_tx.lock().await.send(close).await
+        })
+        .await;
+    }
     if let Some(capture) = capture_finalize {
         if let Ok(capture) = capture.lock() {
             write_websocket_capture(capture.clone(), 101);
         }
     }
     trace_finalize.record(warning);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WsLiveness {
+    ping_after: Duration,
+    pong_deadline: Duration,
+    tick: Duration,
+}
+
+async fn watch_upstream_liveness<F, Fut>(
+    last_upstream_frame: Arc<Mutex<Instant>>,
+    timing: WsLiveness,
+    mut send_ping: F,
+) -> String
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut ping_sent: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(timing.tick).await;
+        let last = match last_upstream_frame.lock() {
+            Ok(last) => *last,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        if let Some(sent) = ping_sent {
+            if last >= sent {
+                ping_sent = None;
+            } else if now.duration_since(sent) >= timing.pong_deadline {
+                return TAP_WS_UNRESPONSIVE_WARNING.to_string();
+            } else {
+                continue;
+            }
+        }
+        if now.duration_since(last) < timing.ping_after {
+            continue;
+        }
+        match tokio::time::timeout(timing.pong_deadline, send_ping()).await {
+            Ok(true) => ping_sent = Some(Instant::now()),
+            Ok(false) => return "websocket_upstream_ping_failed".to_string(),
+            Err(_) => return TAP_WS_UNRESPONSIVE_WARNING.to_string(),
+        }
+    }
 }
 
 fn axum_to_tungstenite(message: AxumWsMessage) -> Option<TungsteniteMessage> {
@@ -4943,6 +5063,110 @@ mod tests {
                 .any(|warning| warning == "upstream_closed_before_terminal"),
             "truncated SSE streams should be visible in the trace"
         );
+    }
+
+    fn fast_liveness() -> WsLiveness {
+        WsLiveness {
+            ping_after: Duration::from_millis(60),
+            pong_deadline: Duration::from_millis(120),
+            tick: Duration::from_millis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn liveness_watch_closes_a_silent_upstream() {
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let pings = Arc::new(AtomicUsize::new(0));
+        let counter = pings.clone();
+        let started = Instant::now();
+        let warning = tokio::time::timeout(
+            Duration::from_secs(2),
+            watch_upstream_liveness(last, fast_liveness(), move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { true }
+            }),
+        )
+        .await
+        .expect("a silent upstream must be given up on");
+        assert_eq!(warning, TAP_WS_UNRESPONSIVE_WARNING);
+        assert_eq!(pings.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() >= Duration::from_millis(180));
+    }
+
+    #[tokio::test]
+    async fn liveness_watch_keeps_an_upstream_that_answers_pings() {
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let pong = last.clone();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let counter = pings.clone();
+        let result = tokio::time::timeout(
+            Duration::from_millis(800),
+            watch_upstream_liveness(last, fast_liveness(), move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let pong = pong.clone();
+                async move {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        *pong.lock().unwrap() = Instant::now();
+                    });
+                    true
+                }
+            }),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "an upstream that answers pings must stay open"
+        );
+        assert!(pings.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn liveness_watch_does_not_ping_while_frames_flow() {
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let feeder = last.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                *feeder.lock().unwrap() = Instant::now();
+            }
+        });
+        let pings = Arc::new(AtomicUsize::new(0));
+        let counter = pings.clone();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            watch_upstream_liveness(last, fast_liveness(), move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { true }
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(pings.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn liveness_watch_reports_a_failed_ping() {
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let warning = tokio::time::timeout(
+            Duration::from_secs(2),
+            watch_upstream_liveness(last, fast_liveness(), || async { false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warning, "websocket_upstream_ping_failed");
+    }
+
+    #[tokio::test]
+    async fn liveness_watch_gives_up_when_the_ping_cannot_be_sent() {
+        let last = Arc::new(Mutex::new(Instant::now()));
+        let warning = tokio::time::timeout(
+            Duration::from_secs(2),
+            watch_upstream_liveness(last, fast_liveness(), std::future::pending::<bool>),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warning, TAP_WS_UNRESPONSIVE_WARNING);
     }
 
     #[tokio::test]
