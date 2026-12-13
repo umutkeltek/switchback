@@ -20,10 +20,13 @@ public enum RefreshRequest: Sendable {
                                    wait: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) async throws {
         let state = try await read(self)
         guard self != .saved, state == "in_progress" else { return }
-        for delay in [2, 4, 8, 16, 30] {
+        var waited = 0, delay = 2
+        while waited < Int(timeout) {
             try await wait(delay)
+            waited += delay
             try Task.checkCancellation()
             if try await read(.scheduled) != "in_progress" { return }
+            delay = min(delay * 2, 30)
         }
         throw OwnerError.timedOut
     }

@@ -30,7 +30,8 @@ import Testing
         try await RefreshRequest.scheduled.collect(read: { _ in "in_progress" }, wait: { delays.append($0) })
         Issue.record("A pending batch cannot report success")
     } catch OwnerError.timedOut {}
-    #expect(delays.reduce(0, +) == 60)
+    #expect(delays.reduce(0, +) == 600)
+    #expect(delays.prefix(6) == [2, 4, 8, 16, 30, 30])
     var calls = 0
     do {
         try await RefreshRequest.forced.collect(read: { _ in
@@ -40,4 +41,11 @@ import Testing
         Issue.record("Cancellation was swallowed")
     } catch is CancellationError {}
     #expect(calls == 1)
+}
+
+@MainActor @Test func aSlowBorrowedBatchStillEndsWithItsReadings() async throws {
+    var elapsed = 0
+    try await RefreshRequest.forced.collect(read: { _ in elapsed >= 200 ? "completed" : "in_progress" },
+                                            wait: { elapsed += $0 })
+    #expect(elapsed >= 200 && elapsed < 240)
 }
