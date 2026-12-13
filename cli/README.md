@@ -616,6 +616,18 @@ ZAI MCP/tool quota is scoped separately from generation quota.
 MiniMax reset times require explicit epoch end timestamps. Untyped relative
 durations leave reset times unavailable while preserving measured usage.
 
+For a menu bar launch without shell variables, put a plain, unexported
+`OPENROUTER_API_KEY` assignment in the private runtime `config/sb.env` (mode 600).
+The limits command exports it to the collector. An update to that key invalidates
+the old balance until a successful refresh.
+
+Optional runtime `config/usage.json` settings apply to limits only. For example,
+`{"disabled_direct_slots":["provider--configured"],"watch_providers":["grok"]}`
+skips the exact direct slot from `sb limits --json` while retaining its cached
+observation and credentials. Remove the slot from the list to resume collection.
+A watched provider without a collector appears under “No reading” and never
+adds capacity or schedules a probe. These settings leave gateway routes intact.
+
 Vault/inline/native-file credentials are explicit unsupported sources on this
 Python observation path; their owning stores are never copied or imported.
 Other providers retain an explicit CodexBar compatibility bridge: Codex uses

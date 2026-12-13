@@ -39,6 +39,7 @@ public struct Coverage: Decodable, Sendable {
     public let provider: String
     public let state: String
     public let reason: String
+    public let watched: Bool?
 }
 public struct UsageAccount: Decodable, Sendable {
     public let provider: String

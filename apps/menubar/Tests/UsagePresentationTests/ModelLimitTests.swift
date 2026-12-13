@@ -102,3 +102,16 @@ private func modelSeat(_ slot: String, fiveHour: Double, weekly: Double, fable: 
     #expect(menu.compactTitle == "Cl 68%")
     #expect(menu.groups[0].accounts[0].lines.contains { $0.contains("Fable") })
 }
+
+@Test func watchedProviderWithoutACollectorIsNamedButNeverCountedAsAnAccount() throws {
+    let data = try snapshot([gaugeSeat("seat1", fiveHour: 80, weekly: 70)], coverage: [
+        ["provider": "grok", "state": "unknown", "reason": "no_usage_collector", "watched": true],
+        ["provider": "gateway", "state": "unknown", "reason": "no_usage_collector"]
+    ])
+    let panel = Presenter.panel(data, now: instant)
+    let directions = Presenter.directions(panel)
+    #expect(panel.accountCount == 1)
+    #expect(directions.reportingCount == 1)
+    #expect(directions.noReading?.text == "No reading: Grok")
+    #expect(directions.noReading?.help == "Grok: No usage source")
+}

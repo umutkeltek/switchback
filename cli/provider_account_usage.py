@@ -315,7 +315,7 @@ def slot_name(provider_id, account_id):
     return slug[:47] + "-" + hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def discover(definitions, families, environment=None):
+def discover(definitions, families, environment=None, *, disabled_slots=()):
     """Resolve only explicit env-backed accounts; never load a secret store."""
     environment = os.environ if environment is None else environment
     definitions = definitions if isinstance(definitions, list) else []
@@ -341,6 +341,9 @@ def discover(definitions, families, environment=None):
                 continue
             account_id = account.get("id")
             account_id = account_id if isinstance(account_id, str) and account_id else f"account-{index + 1}"
+            slot = slot_name(provider_id, account_id)
+            if slot in disabled_slots:
+                continue
             auth = account.get("auth")
             auth = auth if isinstance(auth, dict) else {}
             ref = auth.get("env")
@@ -361,7 +364,7 @@ def discover(definitions, families, environment=None):
                 if subscription in subscriptions:
                     continue
                 subscriptions.add(subscription)
-            accounts.append({"provider": family, "slot": slot_name(provider_id, account_id),
+            accounts.append({"provider": family, "slot": slot,
                              "account_label": ''.join(c for c in account_id if c.isprintable())[:240],
                              "source": "native/" + family, "credential_ref": ref if supported else None,
                              "credential_revision": revision, "region": region,
@@ -370,7 +373,8 @@ def discover(definitions, families, environment=None):
         ref = DEFAULT_ENV[family]
         if family == "zai" and not environment.get(ref) and environment.get("Z_AI_API_KEY"):
             ref = "Z_AI_API_KEY"
-        accounts.extend(discover([{"id": family, "api_key_env": ref}], {family}, environment))
+        accounts.extend(discover([{"id": family, "api_key_env": ref}], {family}, environment,
+                                 disabled_slots=disabled_slots))
     return accounts
 
 

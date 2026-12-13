@@ -549,6 +549,57 @@ class BalanceCollectorTests(unittest.TestCase):
             saved = native.read_json(root / "state/account-usage.json")
             self.assertFalse([r for r in saved["accounts"] if str(r.get("source")).startswith("codexbar/")])
 
+    def test_clean_launch_uses_runtime_key_and_respects_usage_settings(self):
+        import subprocess
+        with tempfile.TemporaryDirectory(prefix="sb-usage-config-") as tmp:
+            root = Path(tmp).resolve()
+            (root / "manifest.json").write_text("{}")
+            config = root / "config"
+            config.mkdir()
+            (config / "sb.env").write_text("OPENROUTER_API_KEY=synthetic_local\n")
+            (config / "usage.json").write_text(json.dumps({
+                "disabled_direct_slots": ["minimax-coding--configured"],
+                "watch_providers": ["grok"]}))
+            engine = root / "engine"
+            engine.write_text("""#!/bin/sh
+case "$2" in
+  providers) echo '{"providers":[{"id":"minimax-coding"},{"id":"openrouter"}]}' ;;
+  get) echo '[{"id":"minimax-coding"},{"id":"openrouter"}]' ;;
+  *) exit 1 ;;
+esac
+""")
+            engine.chmod(0o755)
+            env = dict(HOME=str(root), SWITCHBACK_RUNTIME_ROOT=str(root),
+                       PATH=os.environ["PATH"], SB_BIN=str(engine))
+
+            def limits(*args):
+                result = subprocess.run([str(CLI / "sb"), "limits", "--json", *args],
+                                        env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("synthetic_local", result.stdout + result.stderr)
+                return json.loads(result.stdout)
+
+            data = limits()
+            expected = provider.discover([], {"openrouter"}, {"OPENROUTER_API_KEY": "synthetic_local"})[0]
+            router = next(r for r in data["accounts"] if r["provider"] == "openrouter")
+            self.assertEqual(router["credential_revision"], expected["credential_revision"])
+            self.assertEqual([r["provider"] for r in data["accounts"]], ["openrouter"])
+            self.assertEqual(data["coverage"], [{"provider": "grok", "state": "unknown",
+                                                "reason": "no_usage_collector", "watched": True}])
+            self.assertFalse(usage.refresh_groups(limits("--provider", "grok")))
+            self.assertFalse(usage.refresh_groups(limits("--provider", "minimax", "--refresh")))
+            router.update(observed_at=usage.iso(usage.time.time()),
+                          balances=[{"kind": "prepaid", "balance": 7, "currencyCode": "USD"}])
+            (root / "state").mkdir(exist_ok=True)
+            native.write_json(root / "state/account-usage.json", data)
+            env["OPENROUTER_API_KEY"] = "synthetic_other"
+            self.assertEqual(limits()["accounts"][0]["balances"], router["balances"])
+            (config / "sb.env").write_text("OPENROUTER_API_KEY=synthetic_new\n")
+            self.assertEqual(limits()["accounts"][0]["balances"], [])
+            self.assertEqual(limits("--provider", "openrouter")["coverage"], [])
+            (config / "usage.json").write_text("{}")
+            self.assertEqual(len(limits("--provider", "minimax")["accounts"]), 1)
+
     def test_sb_exports_balance_key_names_for_limits(self):
         import subprocess
         with tempfile.TemporaryDirectory(prefix="sb-balance-env-fixture-") as tmp:

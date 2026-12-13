@@ -194,7 +194,7 @@ extension Presenter {
         let menu = make(snapshot, now: now, pins: pins, refreshing: refreshing, failure: failure)
         let fresh = snapshotIsFresh(snapshot, failure: failure, now: now)
         let selected = pins ?? defaults(snapshot)
-        let providers = menu.groups.compactMap { group -> ProviderPanel? in
+        var providers = menu.groups.compactMap { group -> ProviderPanel? in
             let sourceRows = snapshot.accounts.filter { canonical($0.provider) == group.provider }
             let coverage = snapshot.coverage.first { canonical($0.provider) == group.provider && $0.reason != noCollector }
             guard !sourceRows.isEmpty || coverage != nil else { return nil }
@@ -293,6 +293,11 @@ extension Presenter {
                                  emptyMessage: message, accounts: accounts,
                                  advice: group.provider == "claude" ? bestSeat(snapshot, now: now, failure: failure) : nil,
                                  costTotal: costTotal(snapshot.costSummary, provider: group.provider, title: providerTitle, now: now))
+        }
+        for gap in snapshot.coverage where gap.watched == true {
+            let key = canonical(gap.provider)
+            guard !providers.contains(where: { $0.key == key }) else { continue }
+            providers.append(ProviderPanel(key: key, title: name(key), emptyMessage: issue(gap.reason), accounts: []))
         }
         var result = PanelPresentation(status: menu.status, accountCount: providers.reduce(0) { $0 + $1.accounts.count },
                                        pinnedCount: providers.flatMap(\.accounts).filter(\.pinned).count, providers: providers)

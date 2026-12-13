@@ -522,6 +522,16 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
             except (Refusal, OSError, TimeoutError):
                 default_row["refresh_error"] = "native_usage_unavailable"
         rows.append(default_row)
+    settings = object_value(fs.read_json(Path(runtime) / "config/usage.json"))
+
+    def names(key):
+        values = settings.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) and fs.valid_name(v) for v in values):
+            raise Refusal("invalid usage setting: " + key)
+        return set(values)
+
+    disabled = names("disabled_direct_slots")
+    watched = {backing_provider(name) for name in names("watch_providers")}
     inventory, inventory_error = query([sb, "config", "providers"], 15)
     configured = inventory.get("providers", []) if isinstance(inventory, dict) else []
     families = {backing_provider(x.get("id")) for x in configured if isinstance(x, dict)}
@@ -550,7 +560,7 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
             coverage.append({"provider": family, "state": "unknown", "reason": NO_COLLECTOR})
     definitions, definitions_error = (query([sb, "config", "get", "providers", "--json"], 15)
                                       if families & DIRECT_FAMILIES else ([], None))
-    direct = discover(definitions, families)
+    direct = discover(definitions, families, disabled_slots=disabled)
     direct_rows = []
     deadline = time.monotonic() + timeout
     for account in direct:
@@ -660,6 +670,16 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
         rows += matching
         if not any(x["provider"] == family for x in rows) and not any(x["provider"] == family for x in coverage):
             coverage.append({"provider": family, "state": "unknown", "reason": "no_saved_usage"})
+    if not args.slot:
+        reported = {row["provider"] for row in rows}
+        for family in sorted(watched - reported):
+            if provider not in ("all", family):
+                continue
+            gap = next((row for row in coverage if row["provider"] == family), None)
+            if gap is None:
+                gap = {"provider": family, "state": "unknown", "reason": NO_COLLECTOR}
+                coverage.append(gap)
+            gap["watched"] = True
     if inventory_error:
         coverage.append({"provider": "inventory", "state": "unavailable", "reason": inventory_error})
     if args.slot:
@@ -673,6 +693,7 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
             # Bridge rows saved before a family became native are retired, not kept beside it.
             preserved = [x for x in account_rows(prior) if x.get("provider") != "opencodezen" and not (
                 x.get("provider") in DIRECT_FAMILIES and str(x.get("source", "")).startswith("codexbar/")) and (
+                (x.get("provider") in DIRECT_FAMILIES and x.get("slot") in disabled) or
                 (provider != "all" and x.get("provider") != provider) or
                 (args.slot and x.get("slot") != args.slot))]
             saved = {**result, "accounts": preserved + result["accounts"]}
