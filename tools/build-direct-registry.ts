@@ -122,6 +122,10 @@ const MODELS: ModelRow[] = [
   m("openai", "gpt-oss-20b", "OW", 128_000, false, true, "native", null, null, null, U.openai, ["open-weight: priced per host"]),
 
   // Anthropic — output = 5x input across the line; all 1M context
+  m("anthropic", "claude-fable-5-2", "R", 1_000_000, true, true, "native", 8.0, 40.0, 0.2, U.anthropic),
+  m("anthropic", "claude-opus-5-5", "R/G", 1_000_000, true, true, "native", 4.0, 20.0, 0.2, U.anthropic),
+  m("anthropic", "claude-sonnet-5-5", "G", 1_000_000, true, true, "native", 2.0, 10.0, 0.1, U.anthropic),
+  m("anthropic", "claude-haiku-5-5", "F", 1_000_000, true, true, "native", 0.1, 0.5, 0.01, U.anthropic, ["prompts over 100K tokens: 5x input, output and cache rates"]),
   m("anthropic", "claude-opus-4-8", "R/G", 1_000_000, true, true, "tool-based", 5.0, 25.0, 0.5, U.anthropic, ["NextOpus, live flagship"]),
   m("anthropic", "claude-opus-4-7", "R/G", 1_000_000, true, true, "tool-based", 5.0, 25.0, 0.5, U.anthropic),
   m("anthropic", "claude-opus-4-6", "R/G", 1_000_000, true, true, "tool-based", 5.0, 25.0, 0.5, U.anthropic),
@@ -305,6 +309,7 @@ for (const k of Object.keys(byModel)) {
 // deprecations/retirements across providers). Kept as data so routing can warn.
 const DEPRECATED = [
   { model: "gemini-2.0-flash", providers: ["gemini", "vertex"], status: "deprecated", note: "shutdown soon (Oracle: oracle-providers.md)" },
+  { model: "claude-sonnet-4-5", providers: ["anthropic"], status: "retired", note: "Retired on the Claude API 2026-11-30. Superseded by claude-sonnet-5-5." },
   { model: "claude-3-7-sonnet", providers: ["anthropic", "bedrock", "vertex"], status: "retired", note: "retired across all three surfaces" },
 ];
 

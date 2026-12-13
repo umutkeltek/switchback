@@ -1742,6 +1742,27 @@ function familyResearch(row: Json): Json | null {
   return DIRECT_PROVIDER_RESEARCH[key] ? null : null;
 }
 
+function claude5Research(defaultEffort: "high" | "medium"): Json {
+  return {
+    capabilities: directCaps("anthropic_models_api_docs", {
+      input_modalities: ["text", "image"],
+      image_input: true,
+      reasoning: true,
+      extended_thinking: false,
+      adaptive_thinking: true,
+      default_effort: defaultEffort,
+    }),
+    determinism: {
+      seed_supported: false,
+      temperature_supported: false,
+      top_p_supported: false,
+      note: "Use adaptive thinking and effort instead of sampling parameters.",
+    },
+    limits: directLimits(1_000_000, 128_000),
+    provenance: [source("https://platform.claude.com/docs/en/about-claude/pricing", "pricing_docs", "Standard global rates per million tokens.")],
+  };
+}
+
 const DIRECT_PROVIDER_RESEARCH: Record<string, Json> = {
   "opencode-go/glm-5.2": {
     input_micros_per_mtok: 1_400_000,
@@ -1859,6 +1880,10 @@ const DIRECT_PROVIDER_RESEARCH: Record<string, Json> = {
     architecture: { source: "openai_models_api_docs", architecture_type: "proprietary frontier reasoning model" },
     provenance: [source("https://developers.openai.com/api/docs/models", "model_docs", "GPT-5.5 model context, max output, reasoning, and tool surface.")],
   },
+  "anthropic/claude-fable-5-2": claude5Research("high"),
+  "anthropic/claude-opus-5-5": claude5Research("medium"),
+  "anthropic/claude-sonnet-5-5": claude5Research("high"),
+  "anthropic/claude-haiku-5-5": claude5Research("medium"),
   "anthropic/claude-opus-4-5": {
     capabilities: directCaps("anthropic_models_pricing_docs", {
       input_modalities: ["text", "image"],
