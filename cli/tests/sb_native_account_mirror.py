@@ -109,6 +109,50 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(report["backup"]).read_text())["model"], "sonnet")
         self.assertEqual(json.loads((self.seat / "settings.json").read_text())["model"], "fable")
 
+    def test_account_kept_settings_survive_every_mirror(self):
+        self.settings["permissions"] = {"deny": ["Bash(rm -rf /)"], "allow": ["Read"]}
+        self.write(self.default / "settings.json", self.settings)
+        kept = {"skillOverrides": {"animate": "name-only", "aso": "name-only"},
+                "permissions": {"deny": ["Workflow", "Bash(rm -rf /)", "ScheduleWakeup"]}}
+        self.write(self.seat / "settings.keep.json", kept)
+        rc, report, err = self.mirror()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(report["kept"], ["permissions", "skillOverrides"])
+        merged = json.loads((self.seat / "settings.json").read_text())
+        self.assertEqual(merged["skillOverrides"], kept["skillOverrides"])
+        self.assertEqual(merged["permissions"], {"deny": ["Bash(rm -rf /)", "Workflow", "ScheduleWakeup"],
+                                                 "allow": ["Read"]})
+        self.assertEqual({k: v for k, v in merged.items() if k not in ("skillOverrides", "permissions")},
+                         {k: v for k, v in self.settings.items() if k != "permissions"})
+        written = (self.seat / "settings.json").read_bytes()
+        rc, again, err = self.mirror()
+        self.assertEqual((rc, again["copied"]), (0, []), err)
+        self.assertEqual((self.seat / "settings.json").read_bytes(), written)
+        self.settings["theme"] = "light"
+        self.write(self.default / "settings.json", self.settings)
+        rc, report, err = self.mirror()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("settings_reset", report)
+        merged = json.loads((self.seat / "settings.json").read_text())
+        self.assertEqual((merged["theme"], merged["skillOverrides"]), ("light", kept["skillOverrides"]))
+        self.assertIn("Workflow", merged["permissions"]["deny"])
+        (self.seat / "settings.keep.json").unlink()
+        rc, report, err = self.mirror()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((self.seat / "settings.json").read_bytes(), (self.default / "settings.json").read_bytes())
+
+    def test_kept_settings_with_a_credential_or_bad_json_are_refused(self):
+        self.mirror()
+        before = (self.seat / "settings.json").read_bytes()
+        for bad in ('{"apiKeyHelper": "/bin/echo"}', '{"env": {"ANTHROPIC_BASE_URL": "http://x"}}', "[1]", "{"):
+            with self.subTest(bad=bad):
+                (self.seat / "settings.keep.json").write_text(bad)
+                (self.seat / "settings.keep.json").chmod(0o600)
+                rc, _, err = self.mirror()
+                self.assertEqual(rc, 1)
+                self.assertIn("settings.keep.json", err)
+                self.assertEqual((self.seat / "settings.json").read_bytes(), before)
+
     def test_default_with_a_credential_or_route_override_is_not_copied(self):
         for bad in ({"apiKeyHelper": "/bin/echo"}, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}},
                     {"env": {"CLAUDE_CONFIG_DIR": "/tmp/x"}}):

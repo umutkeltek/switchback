@@ -7,7 +7,11 @@ NAME`, a pool run of `sb account run`, and outside launchers that call
 `sb claude mirror --account NAME`), this module copies that setup into the
 account's own Claude home:
 
-  settings.json        the whole file; local edits are saved under backups/ first
+  settings.json        the whole file; local edits are saved under backups/ first.
+                       An account's own settings.keep.json is merged on top: its
+                       objects merge key by key, its lists add the entries the
+                       default lacks, its other values win. Keep a per-account
+                       setting there, not in settings.json.
   keybindings.json     the whole file
   .lsp.json            the whole file
   .env                 one link to the default's file, only when the account has none
@@ -42,6 +46,7 @@ LINKED_FILES = (".env",)
 WHOLE_FILES = ("keybindings.json", ".lsp.json")
 BACKUPS_KEPT = 10
 STATE = ".switchback-default-mirror.json"
+KEEP = "settings.keep.json"
 CREDENTIAL_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "vertexAuthRefresh")
 BLOCKED_ENV = ("ANTHROPIC_", "OPENAI_", "CLAUDE_CODE_OAUTH", "CLAUDE_CODE_USE_")
 
@@ -108,6 +113,30 @@ def check_settings(body):
     return settings
 
 
+def merge_kept(base, kept):
+    """base with kept on top: objects merge, lists gain missing entries, values win."""
+    merged = dict(base)
+    for key, value in kept.items():
+        old = merged.get(key)
+        if isinstance(old, dict) and isinstance(value, dict):
+            merged[key] = merge_kept(old, value)
+        elif isinstance(old, list) and isinstance(value, list):
+            merged[key] = old + [item for item in value if item not in old]
+        else:
+            merged[key] = value
+    return merged
+
+
+def kept_settings(home):
+    body = read_owned(home / KEEP)
+    if body is None:
+        return None
+    try:
+        return check_settings(body)
+    except Refusal as e:
+        raise Refusal("%s: %s" % (KEEP, str(e).replace("default settings", "kept settings"))) from e
+
+
 def local_keys(current_body, wanted):
     """Top-level keys whose account value would be replaced or dropped."""
     try:
@@ -165,6 +194,11 @@ def mirror_settings(src_home, home, state, report):
         report["notes"].append("default has no settings.json")
         return
     wanted = check_settings(body)
+    kept = kept_settings(home)
+    if kept:
+        wanted = merge_kept(wanted, kept)
+        body = (json.dumps(wanted, indent=2, ensure_ascii=False) + "\n").encode()
+        report["kept"] = sorted(kept)
     target = home / "settings.json"
     current = read_owned(target)
     if same_json(current, body):
@@ -389,6 +423,8 @@ def summary(report):
     lines = []
     if parts:
         lines.append("default setup copied to %s: %s" % (report["slot"], ", ".join(parts)))
+        if report.get("kept") and "settings.json" in report["copied"]:
+            lines.append("  kept from %s: %s" % (KEEP, ", ".join(report["kept"])))
     if report.get("settings_reset"):
         lines.append("  account-only settings replaced by the default: %s (saved: %s)"
                      % (", ".join(report["settings_reset"]), report["backup"]))
