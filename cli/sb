@@ -1588,8 +1588,10 @@ link new projects too. --dry-run shows what would be merged; `sync` repeats the 
 `off` stops linking and prints how to undo the links.
 Every launch of a saved account first copies the default profile's setup into it
 (settings, keybindings, .lsp.json, skills, agents, commands, user MCP servers; the
-default .env is linked only where the account has none). `sb claude mirror` runs
-only that step, for launchers that start an account home without sb.
+default .env is linked only where the account has none). An account's own
+settings.keep.json is merged on top of the copied settings, so a per-account setting
+survives every launch. `sb claude mirror` runs only that step, for launchers that
+start an account home without sb.
 SB_CLAUDE_MIRROR_DEFAULT=0 turns it off everywhere.
 sb claude accounts --json reports observed identities and saved pool bindings separately.
 Set SB_CLAUDE_ACCOUNT_PICKER=0 to disable the automatic picker; --choose-account still works.
