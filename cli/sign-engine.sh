@@ -1,8 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
 
-[[ "$OSTYPE" == darwin* ]] || exit 0
 engine="$1"
+[[ -f "$engine" ]] || { print -ru2 -- "missing engine: $engine"; exit 1; }
+[[ "$OSTYPE" == darwin* ]] || exit 0
 identifier=dev.switchback.cli
 export LC_ALL=C
 kind="$(/usr/bin/file -b "$engine")"

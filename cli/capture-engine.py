@@ -183,6 +183,8 @@ def restart_options(allow_active_restart, restart_reason):
 def apply_locked(plan, work, actor, policy, allow_active_restart=False, restart_reason=None):
     reason = restart_options(allow_active_restart, restart_reason)
     work_guard(work, actor, policy)
+    if plan.get('installed_sha256') is None:
+        raise ValueError('upgrade plan predates signing; create a new plan')
     for name, expected in plan['expected'].items():
         if digest(regular(Path(name))) != expected:
             raise ValueError('capture upgrade input changed: ' + name)

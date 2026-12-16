@@ -23,6 +23,10 @@ if [[ "$*" == "--version" ]]; then
   exit 0
 fi
 if [[ "$*" == *"setup --root"* ]]; then
+  if [[ -n "${FAKE_SETUP_SIGNAL:-}" ]]; then
+    kill -s "$FAKE_SETUP_SIGNAL" "$PPID"
+    exit 0
+  fi
   print -r -- "$*" >> "${FAKE_SETUP_LOG:?FAKE_SETUP_LOG is required}"
   root="${@: -1}"
   mkdir -p "$root"/{config,state/body,eval,receipts,bin,backups}
@@ -56,6 +60,23 @@ file_mode() {
     stat -f '%Lp' "$1"
   fi
 }
+
+if zsh "$CLI_ROOT/sign-engine.sh" "$TMPDIR/missing" 2>"$TMPDIR/missing.err"; then
+  fail "signing accepted a missing engine"
+fi
+assert_contains "$(<"$TMPDIR/missing.err")" "$TMPDIR/missing"
+
+for sig in TERM INT HUP; do
+  interrupted="$TMPDIR/interrupted-$sig"
+  rc=0
+  FAKE_SETUP_SIGNAL="$sig" SWITCHBACK_RUNTIME_ROOT="$interrupted" "$INSTALLER" >"$interrupted.log" 2>&1 || rc=$?
+  expected=143
+  [[ "$sig" == INT ]] && expected=130
+  [[ "$rc" == "$expected" ]] || fail "$sig during setup exited $rc"
+  leftovers=("$interrupted"/bin/.switchback-bin.*(N))
+  (( ! ${#leftovers} )) || fail "$sig left a staged engine"
+  [[ ! -e "$interrupted/bin/switchback-bin" ]] || fail "$sig installed an engine"
+done
 
 assert_file "$SWITCHBACK_RUNTIME_ROOT/manifest.json"
 assert_file "$SWITCHBACK_RUNTIME_ROOT/config/switchback.yaml"

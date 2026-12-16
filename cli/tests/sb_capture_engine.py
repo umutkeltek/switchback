@@ -138,6 +138,13 @@ class CaptureEngineTests(unittest.TestCase):
         for path, expected in self.plan['expected'].items():
             self.assertEqual(self.owner.digest(Path(path)), expected)
 
+    def test_pre_signing_plan_requires_replanning_before_stop(self):
+        del self.plan['installed_sha256']
+        with patch.object(self.owner, 'work_guard'), patch.object(self.owner, 'stop_service') as stop:
+            with self.assertRaisesRegex(ValueError, 'plan predates signing'):
+                self.owner.apply(self.plan, 'work_fixture', 'actor_fixture', 'pol_fixture')
+            stop.assert_not_called()
+
     def test_staged_hash_drift_refuses_before_stopping(self):
         self.plan['installed_sha256'] = '0' * 64
         with patch.object(self.owner, 'work_guard'), patch.object(self.owner, 'stop_service') as stop:

@@ -712,6 +712,8 @@ fi
 mkdir -p "$runtime/bin"
 tmp_engine="$(mktemp "$runtime/bin/.switchback-bin.XXXXXXXX")"
 trap 'rm -f "$tmp_engine"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 cp "$engine" "$tmp_engine"
 chmod 755 "$tmp_engine"
 /bin/zsh "$here/sign-engine.sh" "$tmp_engine"
@@ -750,7 +752,7 @@ fi
 # so a symlinked command works from any current directory.
 installed_engine="$runtime/bin/switchback-bin"
 mv "$tmp_engine" "$installed_engine"
-trap - EXIT
+trap - EXIT INT TERM HUP
 engine_sha256="$(sha256_file "$installed_engine")"
 
 # Long-lived services run their OWN copy of the engine, not the launcher:
