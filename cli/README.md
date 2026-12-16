@@ -117,6 +117,14 @@ copied with `--apply`; sources are preserved and conflicts are skipped. On
 macOS, `switchback setup launch-agent --plan` previews the user service, while
 `--apply` backs up and writes the plist without loading or restarting it.
 
+On macOS, full installs, engine-only installs and capture upgrades sign a
+staged copy of each unsigned or ad hoc Mach-O engine with the identifier
+`dev.switchback.cli`. Service copies inherit the signed bytes. The Cargo
+output and any supplied binary stay unchanged. An engine with a certificate
+must already verify with that identifier. The installer keeps its signature.
+Ad hoc signing fixes the identifier, but the code hash can still change.
+Check the installed file with `codesign -dv --verbose=4` and `codesign -d -r-`.
+
 ## Mode Taxonomy
 
 Use `sb modes` and `sb lane list` as the live explanation. There is one front door: `sb`. Thin shortcut wrappers call back into it.
@@ -982,6 +990,11 @@ updates the generation's engine, manifest, backup enrollment and repair authorit
 together, and restores the prior generation if the new process fails to start.
 State and archive locations stay bound to their existing generation. Install this
 owner through `SB_INSTALL_CAPTURE_OWNERS_ONLY=1 cli/install.sh`.
+
+The upgrade plan records the input as `binary_sha256` and the staged result
+as `installed_sha256`. Both must match again before the service stops.
+The receipt records the installed hash as `binary_sha256` and the input as
+`source_binary_sha256`. Automatic rollback restores the original bytes.
 
 When the operator explicitly approves a brief interruption, add
 `--allow-active-restart --restart-reason "Operator approved maintenance"` to the

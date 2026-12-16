@@ -10,6 +10,8 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 
 
@@ -45,6 +47,21 @@ def atomic(path, data, mode):
 
 def encode(data):
     return (json.dumps(data, indent=2, sort_keys=True) + '\n').encode()
+
+
+def stage_engine(binary, expected=None):
+    data = regular(binary).read_bytes()
+    source_sha256 = hashlib.sha256(data).hexdigest()
+    if expected is not None and source_sha256 != expected:
+        raise ValueError('candidate engine changed')
+    if sys.platform == 'darwin':
+        with tempfile.TemporaryDirectory(prefix='switchback-sign-') as directory:
+            staged = Path(directory) / 'switchback'
+            staged.write_bytes(data)
+            staged.chmod(0o755)
+            subprocess.run(['/bin/zsh', Path(__file__).with_name('sign-engine.sh'), staged], check=True)
+            data = staged.read_bytes()
+    return source_sha256, data
 
 
 def plan(runtime, generation, binary, commit, launch_agents=None):
@@ -89,8 +106,10 @@ def plan(runtime, generation, binary, commit, launch_agents=None):
         if repair.get('engine') != str(engine) or repair.get('engine_sha256') != digest(engine):
             raise ValueError('repair engine authority changed')
         files.append(repair_path)
+    source_sha256, staged = stage_engine(binary)
     return dict(schema='switchback/capture-engine-upgrade-plan@1', runtime=str(runtime), generation=generation,
-                engine=str(engine), binary=str(binary), binary_sha256=digest(binary), source_commit=commit,
+                engine=str(engine), binary=str(binary), binary_sha256=source_sha256, source_commit=commit,
+                installed_sha256=hashlib.sha256(staged).hexdigest(),
                 label=label, launch_path=str(launch_path), manifest_path=str(manifest_path), registry_path=str(registry_path),
                 repair_path=str(repair_path), repair_targeted=repair_targeted,
                 expected={str(p): digest(p) for p in files}, state_dir=row['state_dir'], archive_root=row['archive_root'])
@@ -167,8 +186,9 @@ def apply_locked(plan, work, actor, policy, allow_active_restart=False, restart_
     for name, expected in plan['expected'].items():
         if digest(regular(Path(name))) != expected:
             raise ValueError('capture upgrade input changed: ' + name)
-    if digest(regular(Path(plan['binary']))) != plan['binary_sha256']:
-        raise ValueError('candidate engine changed')
+    _, staged = stage_engine(Path(plan['binary']), plan['binary_sha256'])
+    if hashlib.sha256(staged).hexdigest() != plan['installed_sha256']:
+        raise ValueError('staged engine differs from plan')
     pid = service_pid(plan['label']) if allow_active_restart else wait_quiet(plan['label'])
     if not pid:
         raise ValueError('capture service is not live')
@@ -207,22 +227,23 @@ def apply_locked(plan, work, actor, policy, allow_active_restart=False, restart_
         manifest_bytes = encode(manifest)
         registry = read(Path(plan['registry_path']))
         row = next(g for g in registry['generations'] if g['id'] == plan['generation'])
-        row['binary_sha256'] = plan['binary_sha256']
+        row['binary_sha256'] = plan['installed_sha256']
         row['manifest_sha256'] = hashlib.sha256(manifest_bytes).hexdigest()
-        atomic(Path(plan['engine']), Path(plan['binary']).read_bytes(), 0o755)
+        atomic(Path(plan['engine']), staged, 0o755)
         changed = True
         atomic(Path(plan['manifest_path']), manifest_bytes, originals[Path(plan['manifest_path'])][1])
         atomic(Path(plan['registry_path']), encode(registry), originals[Path(plan['registry_path'])][1])
         if plan['repair_targeted']:
             repair = read(Path(plan['repair_path']))
-            repair['engine_sha256'] = plan['binary_sha256']
+            repair['engine_sha256'] = plan['installed_sha256']
             atomic(Path(plan['repair_path']), encode(repair), originals[Path(plan['repair_path'])][1])
         start_service(plan)
         stopped = False
         activated = True
         receipt = dict(schema='switchback/capture-engine-upgrade-receipt@1', work_id=work, policy_decision_id=policy,
                        generation=plan['generation'], previous_pid=pid, current_pid=service_pid(plan['label']),
-                       binary_sha256=plan['binary_sha256'], source_commit=plan['source_commit'],
+                       binary_sha256=plan['installed_sha256'], source_binary_sha256=plan['binary_sha256'],
+                       source_commit=plan['source_commit'],
                        state_dir=plan['state_dir'], archive_root=plan['archive_root'], journal=str(journal), upgraded=True,
                        cutover_mode=plan['cutover_mode'], active_connections_at_cutover=active_connections,
                        restart_reason=plan['restart_reason'])

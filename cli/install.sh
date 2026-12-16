@@ -203,7 +203,7 @@ print('restored exact enrolled native Claude owner; registration preserved')
 PY
   fi
   mkdir -p "$runtime/bin/entrypoints" "$runtime/backups/capture-owners"
-  for tool in sb native-clients.py capture-repair.py capture-engine.py; do
+  for tool in sb native-clients.py capture-repair.py sign-engine.sh capture-engine.py; do
     [[ -f "$here/$tool" ]] || { print -u2 "error: capture owner source missing: $tool"; exit 1; }
     [[ ! -L "$runtime/bin/$tool" ]] || { print -u2 "error: refusing owner symlink: $tool"; exit 1; }
     if [[ -f "$runtime/bin/$tool" ]]; then cp "$runtime/bin/$tool" "$runtime/backups/capture-owners/$tool.bak-previous"; fi
@@ -499,6 +499,7 @@ if (( engine_only )); then
 
   cp "$SB_BIN" "$tmp_engine"
   chmod 755 "$tmp_engine"
+  /bin/zsh "$here/sign-engine.sh" "$tmp_engine"
   engine_sha256="$(sha256_file "$tmp_engine")"
   version="unknown"
   if version_output="$("$tmp_engine" --version 2>/dev/null)"; then
@@ -708,6 +709,13 @@ else
   engine="$root/target/release/switchback"
 fi
 
+mkdir -p "$runtime/bin"
+tmp_engine="$(mktemp "$runtime/bin/.switchback-bin.XXXXXXXX")"
+trap 'rm -f "$tmp_engine"' EXIT
+cp "$engine" "$tmp_engine"
+chmod 755 "$tmp_engine"
+/bin/zsh "$here/sign-engine.sh" "$tmp_engine"
+
 # Seed only absent files. The relay template is installed before `setup` so the
 # runtime initializer validates and preserves it instead of replacing it with
 # the credential-free quickstart template.
@@ -734,17 +742,15 @@ runtime_manifest="$runtime/manifest.json"
 if [[ -f "$runtime_manifest" ]]; then
   echo "  kept existing runtime layout $runtime_manifest"
 else
-  SWITCHBACK_RUNTIME_ROOT="$runtime" "$engine" --json setup --root "$runtime" >/dev/null
+  SWITCHBACK_RUNTIME_ROOT="$runtime" "$tmp_engine" --json setup --root "$runtime" >/dev/null
 fi
 
 # Keep the real executable and its relocatable launcher inside the owned
 # runtime tree. The launcher derives the runtime from its own installed path,
 # so a symlinked command works from any current directory.
 installed_engine="$runtime/bin/switchback-bin"
-tmp_engine="$runtime/bin/.switchback-bin.$$.tmp"
-cp "$engine" "$tmp_engine"
-chmod 755 "$tmp_engine"
 mv "$tmp_engine" "$installed_engine"
+trap - EXIT
 engine_sha256="$(sha256_file "$installed_engine")"
 
 # Long-lived services run their OWN copy of the engine, not the launcher:

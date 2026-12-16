@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -128,6 +129,67 @@ class CaptureEngineTests(unittest.TestCase):
                 self.owner.apply(self.plan,'work_fixture','actor_fixture','pol_fixture')
             stop.assert_not_called()
 
+    def test_signing_failure_leaves_service_and_enrollment_untouched(self):
+        with patch.object(self.owner, 'work_guard'), patch.object(self.owner, 'stop_service') as stop, \
+                patch.object(self.owner, 'stage_engine', side_effect=subprocess.CalledProcessError(1, 'codesign')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.owner.apply(self.plan, 'work_fixture', 'actor_fixture', 'pol_fixture')
+            stop.assert_not_called()
+        for path, expected in self.plan['expected'].items():
+            self.assertEqual(self.owner.digest(Path(path)), expected)
+
+    def test_staged_hash_drift_refuses_before_stopping(self):
+        self.plan['installed_sha256'] = '0' * 64
+        with patch.object(self.owner, 'work_guard'), patch.object(self.owner, 'stop_service') as stop:
+            with self.assertRaisesRegex(ValueError, 'staged engine differs from plan'):
+                self.owner.apply(self.plan, 'work_fixture', 'actor_fixture', 'pol_fixture')
+            stop.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires macOS codesign')
+    def test_rebuilt_engines_keep_identifier_and_record_the_installed_bytes(self):
+        installer = Path(self.owner.__file__).with_name('install.sh')
+        runtime = self.root / 'cli'
+        (runtime / 'bin').mkdir(parents=True)
+        (runtime / 'manifest.json').write_text(json.dumps(
+            dict(schema='switchback/runtime-manifest@1', owner='switchback')))
+        service = runtime / 'bin/switchback-fixture-bin'
+        service.write_bytes(b'original')
+        installed = runtime / 'bin/switchback-bin'
+        env = dict(HOME=str(self.root), PATH=os.environ['PATH'], PREFIX=str(self.root / 'prefix'),
+                   SWITCHBACK_RUNTIME_ROOT=str(runtime), SB_BIN=str(self.new))
+        hashes = set()
+        for mode in ('0', '1'):
+            subprocess.run(['clang', '-x', 'c', '-', '-o', self.new], check=True, text=True,
+                           input='int main(void) { return ' + mode + '; }')
+            source = self.owner.digest(self.new)
+            subprocess.run(['zsh', installer], env=dict(env, SB_INSTALL_ENGINE_ONLY=mode),
+                           stdout=subprocess.DEVNULL, check=True)
+            signed = self.owner.digest(installed)
+            hashes.add(signed)
+            self.assertEqual(self.owner.read(runtime / 'bin/install-provenance.json')['sha256'], signed)
+            if mode == '0':
+                self.assertEqual(self.owner.digest(service), signed)
+            else:
+                backup = runtime / 'bin/switchback-bin.bak-engine-only'
+                self.assertEqual(self.owner.digest(service), self.owner.digest(backup))
+            plan = self.owner.plan(self.runtime, self.generation, self.new, 'b'*40, self.root/'agents')
+            with patch.object(self.owner, 'work_guard'), patch.object(self.owner, 'wait_quiet', return_value=71), \
+                    patch.object(self.owner, 'service_pid', return_value=71), patch.object(self.owner, 'connections', return_value=[]), \
+                    patch.object(self.owner, 'stop_service'), patch.object(self.owner, 'start_service'):
+                receipt = self.owner.apply(plan, 'work_fixture', 'actor_fixture', 'pol_fixture')
+            for path in (installed, self.engine):
+                subprocess.run(['codesign', '--verify', '--strict', '-R=identifier "dev.switchback.cli"', path], check=True)
+                self.assertEqual(self.owner.digest(path), signed)
+            self.assertEqual(self.owner.digest(self.new), source)
+            self.assertEqual(plan['binary_sha256'], source)
+            self.assertEqual(plan['installed_sha256'], signed)
+            self.assertEqual(receipt['binary_sha256'], signed)
+            self.assertEqual(receipt['source_binary_sha256'], source)
+            registry = self.owner.read(self.runtime / 'config/capture-backup-generations.json')
+            self.assertEqual(registry['generations'][0]['binary_sha256'], signed)
+            self.assertEqual(self.owner.read(self.runtime / 'config/capture-repair.json')['engine_sha256'], signed)
+        self.assertEqual(len(hashes), 2)
+
     def test_success_updates_coupled_authority_and_preserves_state(self):
         pid = [71]
         def stop(plan): pid[0] = None
@@ -215,6 +277,7 @@ class CaptureOwnerInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installer.read_bytes(), self.original.read_bytes())
         self.assertTrue((self.runtime / 'bin/capture-engine.py').is_file())
+        self.assertTrue((self.runtime / 'bin/sign-engine.sh').is_file())
 
     def test_exact_registered_native_owner_can_be_restored(self):
         self.installer.write_bytes(b'changed owner fixture')
