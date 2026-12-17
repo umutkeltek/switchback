@@ -13,6 +13,8 @@ import native_claude_key_usage as key_usage
 
 SCHEMA = "switchback/account-usage@1"
 FRESH_SECONDS = 900
+OPENCODE_GO_CONSOLE = "opencode/console"
+OPENCODE_GO_SLOT = "opencode-go"
 # Coverage reason for a configured family that no collector can observe; it is never scheduled.
 NO_COLLECTOR = "no_usage_collector"
 ALIASES = {"zai-coding": "zai", "zai-coding-headroom": "zai",
@@ -597,7 +599,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
         direct_rows.append(row)
     rows += direct_rows
     families -= DIRECT_FAMILIES
-    vendor_rows = [x for x in account_rows(cached) if str(x.get("source", "")).startswith("codexbar/")]
+    vendor_rows = [x for x in account_rows(cached) if str(x.get("source", "")).startswith("codexbar/")
+                   or (x.get("provider") == "opencodego" and x.get("source") == OPENCODE_GO_CONSOLE)]
     # Retire old local quota estimates on reads too, before the next refresh.
     for row in vendor_rows:
         if row.get("provider") == "opencodego" and row.get("source") == "codexbar/local":
@@ -613,6 +616,28 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                 vendor_rows = [x for x in vendor_rows if x.get("provider") != "codex"] + history
         except (OSError, ValueError, Refusal):
             coverage.append({"provider": "codex", "state": "unavailable", "reason": "history_unreadable"})
+    console_error = None
+    if args.refresh and "opencodego" in families and should_refresh(args, "opencodego"):
+        # The OpenCode console meter needs only the plan key the OpenCode CLI holds; CodexBar
+        # stays the fallback because it needs a browser session for the same numbers.
+        from provider_account_usage import collect_opencode_go
+        settings = next((x for x in collectors if isinstance(x, dict) and x.get("id") == "opencodego"), {})
+        try:
+            sampled = time.time()
+            go_windows, go_notes = collect_opencode_go(Path.home(), timeout, sampled, window)
+            row = {"provider": "opencodego", "slot": OPENCODE_GO_SLOT, "source": OPENCODE_GO_CONSOLE,
+                   "credential_ref": "opencode-cli:auth.json#opencode-go", "observed_at": iso(sampled),
+                   "windows": go_windows, "balances": [],
+                   "notes": go_notes + ["OpenCode console plan meter; key from the OpenCode CLI."]}
+            workspace = label(settings.get("workspaceID") or os.environ.get("CODEXBAR_OPENCODEGO_WORKSPACE_ID"))
+            if workspace:
+                row["workspace_ref"] = workspace
+            vendor_rows = [x for x in vendor_rows if x.get("provider") != "opencodego"] + [row]
+            families.discard("opencodego")
+            rows += [row]
+        except UsageError as failure:
+            if str(failure) != "credential_unavailable":
+                console_error = "opencode_console_" + str(failure)
     bridge_available = shutil.which("codexbar") if args.refresh else None
     if args.refresh and not bridge_available:
         for family in sorted(families):
@@ -656,6 +681,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
             if fresh:
                 vendor_rows = [x for x in vendor_rows if x.get("provider") != family] + fresh
             else:
+                if family == "opencodego" and console_error:
+                    error = console_error
                 coverage.append({"provider": family, "state": "unavailable", "reason": error or "no_usage_source"})
                 for row in vendor_rows:
                     if row.get("provider") == family:
