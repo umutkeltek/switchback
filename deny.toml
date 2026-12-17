@@ -4,7 +4,11 @@
 [advisories]
 # Fail on security advisories; allow unmaintained as a warning.
 yanked = "warn"
-ignore = []
+ignore = [
+    # Accepted; reason in .cargo/audit.toml (nightly-only AVX-512 backend,
+    # not compiled on stable; x25519 path unaffected).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 backend is nightly-only; Switchback builds on stable" },
+]
 
 [licenses]
 # Permissive licenses our dependency tree uses, plus our own (Elastic-2.0).

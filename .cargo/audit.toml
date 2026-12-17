@@ -1,0 +1,14 @@
+# cargo-audit configuration (read by `cargo audit` and the CI audit job).
+# Keep `ignore` in step with `[advisories] ignore` in deny.toml.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 (via age -> x25519-dalek), AVX-512 backend bug.
+    # Accepted 2026-12-17: in 4.0-4.1.3 that backend is compiled only by a
+    # nightly rustc and used only on an x86_64 CPU with avx512ifma/avx512vl.
+    # Switchback builds on stable (rust-toolchain.toml); the Macs it runs on
+    # are aarch64. age uses x25519 x-only multiplication, which the advisory
+    # names as unaffected. The patched 5.1 line needs age 0.13 (a breaking
+    # change to the vault's encryption crate); drop this entry with that upgrade.
+    "RUSTSEC-2026-0620",
+]
