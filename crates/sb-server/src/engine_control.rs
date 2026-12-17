@@ -4348,6 +4348,7 @@ fn listed_args(row: &Value) -> Vec<&str> {
 ///
 /// It never closes a gate a request waits at, and never unloads: a request
 /// for the model is never held or ended because of it.
+#[allow(clippy::result_large_err)] // Err is a ready-to-return HTTP Response, by design.
 pub(crate) async fn load_target(
     state: &EngineCtx,
     target: &str,
@@ -4442,6 +4443,7 @@ pub(crate) async fn load_target(
 /// apply). A machine that is going away ends the wait at once (503) with no
 /// listing after it. Never unloads: past the bound the load fails and the
 /// old process is left alone.
+#[allow(clippy::result_large_err)] // Err is a ready-to-return HTTP Response, by design.
 async fn wait_old_process(
     state: &EngineCtx,
     lane: &EngineLane,
