@@ -411,6 +411,17 @@ struct SegmentWriterState {
     active: Option<ActiveSegment>,
 }
 
+#[derive(Clone, Copy)]
+struct AppendedFrame {
+    start: u64,
+    previous_write_at_unix_ms: i64,
+}
+
+enum IndexAttempt {
+    NotCommitted(BodyLogError),
+    CommitUncertain(BodyLogError),
+}
+
 impl Drop for SegmentWriterState {
     fn drop(&mut self) {
         if let Some(active) = self.active.take() {
@@ -971,6 +982,18 @@ impl BodyLogger {
         observed_at_unix_ms: i64,
         before_preparation: impl FnOnce() -> Result<()>,
     ) -> Result<BodyRecord> {
+        self.record_segmented_at_with_hooks(input, observed_at_unix_ms, before_preparation, || {
+            Ok(())
+        })
+    }
+
+    fn record_segmented_at_with_hooks(
+        &self,
+        input: BodyEventInput,
+        observed_at_unix_ms: i64,
+        before_preparation: impl FnOnce() -> Result<()>,
+        after_append: impl FnOnce() -> Result<()>,
+    ) -> Result<BodyRecord> {
         let mut record = BodyRecord {
             event_id: new_event_id(observed_at_unix_ms),
             request_id: input.request_id,
@@ -999,14 +1022,32 @@ impl BodyLogger {
             .map_err(|_| BodyLogError::new("capture segment writer lock poisoned"))?;
         let frame =
             self.prepare_segment_frame(&mut writer, &mut record, &input.body, before_preparation)?;
-        let mut conn = open_index_connection(&self.index_path)?;
-        let transaction =
-            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Retain the no-duplicate retry boundary: a failed BEGIN appends nothing.
-        Self::append_prepared_segment_frame(&mut writer, &record, &frame)?;
-        insert_record_on(&transaction, &record)?;
-        upsert_segment_projection_on(&transaction, &record)?;
-        transaction.commit()?;
+        // Append before reserving SQLite's sole writer, so a slow append never
+        // blocks other writers. The writer mutex keeps this frame last in the
+        // segment until it is indexed or withdrawn.
+        let appended = Self::append_prepared_segment_frame(&mut writer, &record, &frame)?;
+        let indexed = after_append()
+            .map_err(IndexAttempt::NotCommitted)
+            .and_then(|()| self.index_appended_record(&record));
+        match indexed {
+            Ok(()) => {}
+            // Retain the no-duplicate retry boundary: the tap retries with a
+            // new event id, so an uncommitted attempt must leave no frame.
+            Err(IndexAttempt::NotCommitted(err)) => {
+                return Err(match Self::withdraw_segment_frame(&mut writer, appended) {
+                    Ok(()) => err,
+                    Err(withdraw) => BodyLogError {
+                        message: format!(
+                            "{}; the unindexed frame could not be withdrawn: {}",
+                            err.message, withdraw.message
+                        ),
+                        io_kind: err.io_kind,
+                    },
+                });
+            }
+            // A failed COMMIT may still be durable; its frame must stay.
+            Err(IndexAttempt::CommitUncertain(err)) => return Err(err),
+        }
         self.pressure
             .lock()
             .map_err(|_| BodyLogError::new("capture pressure lock poisoned"))?
@@ -2128,22 +2169,69 @@ impl BodyLogger {
         writer: &mut SegmentWriterState,
         record: &BodyRecord,
         frame: &[u8],
-    ) -> Result<()> {
+    ) -> Result<AppendedFrame> {
         let active = writer
             .active
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| BodyLogError::new("capture segment was not created"))?;
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         set_owner_only(&mut options);
         let mut file = options.open(&active.path)?;
         set_private_file(&active.path)?;
-        file.write_all(frame)?;
-        file.flush()?;
-        if let Some(active) = writer.active.as_mut() {
-            active.last_write_at_unix_ms = record.observed_at_unix_ms;
+        let appended = AppendedFrame {
+            start: file.metadata()?.len(),
+            previous_write_at_unix_ms: active.last_write_at_unix_ms,
+        };
+        if let Err(err) = file.write_all(frame).and_then(|()| file.flush()) {
+            let _ = truncate_partial_segment_tail(&file, appended.start);
+            return Err(err.into());
         }
-        Ok(())
+        active.last_write_at_unix_ms = record.observed_at_unix_ms;
+        Ok(appended)
+    }
+
+    fn index_appended_record(&self, record: &BodyRecord) -> std::result::Result<(), IndexAttempt> {
+        let mut conn =
+            open_index_connection(&self.index_path).map_err(IndexAttempt::NotCommitted)?;
+        let transaction = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| IndexAttempt::NotCommitted(err.into()))?;
+        insert_record_on(&transaction, record).map_err(IndexAttempt::NotCommitted)?;
+        upsert_segment_projection_on(&transaction, record).map_err(IndexAttempt::NotCommitted)?;
+        transaction
+            .commit()
+            .map_err(|err| IndexAttempt::CommitUncertain(err.into()))
+    }
+
+    /// Remove an uncommitted frame. If that fails, seal the segment so the
+    /// retry starts a new one and unsealed-segment recovery cannot replay the
+    /// orphan as a second copy of the body.
+    fn withdraw_segment_frame(
+        writer: &mut SegmentWriterState,
+        appended: AppendedFrame,
+    ) -> Result<()> {
+        let active = writer
+            .active
+            .as_mut()
+            .ok_or_else(|| BodyLogError::new("capture segment disappeared before withdrawal"))?;
+        let withdrawn = OpenOptions::new()
+            .write(true)
+            .open(&active.path)
+            .map_err(BodyLogError::from)
+            .and_then(|file| truncate_partial_segment_tail(&file, appended.start));
+        match withdrawn {
+            Ok(()) => {
+                active.last_write_at_unix_ms = appended.previous_write_at_unix_ms;
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(active) = writer.active.take() {
+                    let _ = seal_active_segment(active);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn create_segment(&self, storage: &'static str, bucket_start_ms: i64) -> Result<ActiveSegment> {
@@ -3790,6 +3878,156 @@ mod tests {
         let record = record.unwrap();
         assert_eq!(logger.read_record_body(&record).unwrap(), b"preserved body");
         drop(peer);
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn live_writer_fixture(label: &str) -> (PathBuf, BodyLogger) {
+        let root = std::env::temp_dir().join(format!(
+            "sb-live-lock-{label}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let logger = BodyLogger::new(BodyLoggerConfig {
+            state_dir: root.join("state"),
+            archive_root: root.join("archive"),
+            legacy_jsonl: None,
+            inline_threshold_bytes: 1,
+        })
+        .unwrap();
+        (root, logger)
+    }
+
+    fn live_writer_input(request_id: &str, body: &[u8]) -> BodyEventInput {
+        BodyEventInput {
+            request_id: request_id.to_string(),
+            capture_stage: CaptureStage::ClientInbound,
+            protocol: "fixture".to_string(),
+            upstream: None,
+            model: None,
+            status: None,
+            content_type: None,
+            metadata: serde_json::json!({}),
+            body: body.to_vec(),
+        }
+    }
+
+    fn active_segment_request_ids(logger: &BodyLogger) -> Vec<String> {
+        let path = logger
+            .segment_writer
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|active| active.path.clone());
+        let mut ids = Vec::new();
+        if let Some(path) = path {
+            streaming::visit_segment(&path, false, |captured, _| {
+                ids.push(captured.request_id.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        ids
+    }
+
+    #[test]
+    fn live_body_append_leaves_the_index_available_to_an_independent_writer() {
+        let (root, logger) = live_writer_fixture("append");
+        let mut peer = Connection::open(&logger.index_path).unwrap();
+        peer.busy_timeout(Duration::from_millis(10)).unwrap();
+        let mut peer_result = None;
+        let record = logger
+            .record_segmented_at_with_hooks(
+                live_writer_input("append-lock-scope", b"appended body"),
+                now_unix_ms(),
+                || Ok(()),
+                || {
+                    // The body frame is on disk here. A slow append (load 335,
+                    // 2026-12-02: 4.4 s) must not hold SQLite's sole writer.
+                    peer_result = Some(
+                        peer.transaction_with_behavior(TransactionBehavior::Immediate)
+                            .and_then(|transaction| transaction.rollback()),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(peer_result, Some(Ok(()))),
+            "the body append held the index write reservation: {peer_result:?}"
+        );
+        assert_eq!(logger.read_record_body(&record).unwrap(), b"appended body");
+        drop(peer);
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_index_insert_leaves_no_frame_for_the_retry_to_duplicate() {
+        let (root, logger) = live_writer_fixture("insert-fails");
+        logger
+            .record(live_writer_input("before", b"kept body"))
+            .unwrap();
+        let conn = Connection::open(&logger.index_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_probe BEFORE INSERT ON body_events \
+             WHEN NEW.request_id = 'refused' \
+             BEGIN SELECT RAISE(ABORT, 'probe refused the row'); END;",
+        )
+        .unwrap();
+        let err = logger
+            .record(live_writer_input("refused", b"refused body"))
+            .unwrap_err();
+        assert!(err.to_string().contains("probe refused"), "{err}");
+        assert_eq!(active_segment_request_ids(&logger), vec!["before"]);
+        conn.execute_batch("DROP TRIGGER refuse_probe;").unwrap();
+        logger
+            .record(live_writer_input("refused", b"refused body"))
+            .unwrap();
+        assert_eq!(
+            active_segment_request_ids(&logger),
+            vec!["before", "refused"],
+            "a failed attempt left a frame that recovery would index as a duplicate"
+        );
+        logger
+            .record(live_writer_input("after", b"next body"))
+            .unwrap();
+        let ids = active_segment_request_ids(&logger);
+        assert_eq!(ids, vec!["before", "refused", "after"]);
+        let indexed: i64 = conn
+            .query_row("SELECT count(*) FROM body_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed, 3);
+        drop(conn);
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn busy_index_leaves_no_frame_and_the_retry_writes_exactly_one() {
+        let (root, logger) = live_writer_fixture("busy");
+        logger
+            .record(live_writer_input("before", b"kept body"))
+            .unwrap();
+        let locker = Connection::open(&logger.index_path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for _ in 0..3 {
+            assert!(logger
+                .record(live_writer_input("blocked", b"blocked body"))
+                .is_err());
+            assert_eq!(active_segment_request_ids(&logger), vec!["before"]);
+        }
+        locker.execute_batch("ROLLBACK;").unwrap();
+        let record = logger
+            .record(live_writer_input("blocked", b"blocked body"))
+            .unwrap();
+        assert_eq!(
+            active_segment_request_ids(&logger),
+            vec!["before", "blocked"]
+        );
+        assert_eq!(logger.read_record_body(&record).unwrap(), b"blocked body");
+        drop(locker);
         drop(logger);
         fs::remove_dir_all(root).unwrap();
     }
