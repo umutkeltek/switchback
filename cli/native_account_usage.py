@@ -146,6 +146,37 @@ def signin_current(windows, now):
     return False
 
 
+def matching_default_windows(fs, binding, timeout):
+    from native_account_catalog import claude_binding
+
+    def read():
+        data = object_value(fs.read_json(Path.home() / ".claude.json"))
+        identity = object_value(data.get("oauthAccount"))
+        if claude_binding(identity.get("accountUuid"), identity.get("organizationUuid")) != binding:
+            return None
+        return claude_windows(data, binding["account_uuid"], time.time())
+
+    def current(windows):
+        cutoff = time.time() - getattr(fs, "usage_snapshot_ms", 60000) / 1000
+        return any(w["name"] == "seven_day" and w["state"] == "fresh"
+                   and (timestamp(w["sampled_at"]) or 0) >= cutoff for w in windows or [])
+
+    try:
+        windows = read()
+        if windows is None:
+            return []
+        if not current(windows):
+            refresh = getattr(fs, "refresh_quota", None)
+            if not refresh or not refresh(Path.home() / ".claude", min(timeout, 45), propagate_cancel=True):
+                return []
+            windows = read()
+        return windows if current(windows) else []
+    except InterruptedError as exc:
+        raise Refusal("usage refresh cancelled") from exc
+    except (Refusal, OSError, ValueError):
+        return []
+
+
 def model_slug(display):
     """Stable lowercase window suffix for a model display name: "Fable" -> "fable"."""
     words = ''.join(c if c.isascii() and c.isalnum() else ' ' for c in display.lower()).split()
@@ -451,6 +482,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                         row["observed_at"] = previous.get("observed_at")
                         if previous.get("source") == key_usage.SOURCE:
                             row["source"] = key_usage.SOURCE
+                        elif previous.get("usage_profile") == "default":
+                            row["usage_profile"] = "default"
                 elif published and row["identity_state"] == "unknown" and previous.get("source") == key_usage.SOURCE:
                     # The sign-in is gone; the last key reading is still this slot's published observation.
                     row["windows"] = previous.get("windows", [])
@@ -458,6 +491,16 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                     row["source"] = key_usage.SOURCE
                 else:
                     error = "identity_mismatch"
+                if (not published and native_refresh is None and row["enabled"] and key_path is not None and
+                        row["identity_state"] == "matched" and not default_home(native, home) and
+                        (error or not signin_current(row["windows"], time.time()))):
+                    alternate = matching_default_windows(fs, binding, timeout)
+                    if alternate:
+                        row["windows"] = alternate
+                        row["usage_profile"] = "default"
+                        error = None
+                        if isinstance(getattr(args, "_current_rows", None), set):
+                            args._current_rows.add((native, slot.name))
                 row["observed_at"] = next((w["sampled_at"] for w in row["windows"] if w.get("sampled_at")), row["observed_at"])
                 # The sign-in reading stays first. Only when it failed or is old, and a key is configured
                 # for this slot, one small key call reads the windows instead.

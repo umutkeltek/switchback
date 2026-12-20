@@ -597,7 +597,13 @@ default account.
 A Claude browser sign-in ends after a while; a key made with `claude setup-token`
 lasts longer but `/usage` gives no limits with it. When a slot's sign-in reading
 fails or is older than the 15-minute trust window, and a key is configured for that
-slot, the refresh makes one small call on the cheapest model with the key in an
+slot, the collector first checks for a current signed-in default profile with
+the same account and organization. Only refreshes may run its native `/usage`
+command. The collector verifies the identity again and checks the usage
+snapshot belongs to that account. Results retain their own timestamps and
+model-scoped weeks under the existing slot, marked `usage_profile: default`.
+A read without refresh only returns the published observation. If that lookup
+also fails, the refresh makes one small call on the cheapest model with the key in an
 empty settings folder and reads the 5-hour and weekly windows from its
 `rate_limit_event`. Such a row has source `native/claude-key`. A limit reply is a
 reading (no room until the reset), not an error. The key call shows no
