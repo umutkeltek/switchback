@@ -20,7 +20,7 @@ priced: its tokens are counted and reported as unpriced.
 """
 import re
 
-PRICES_VERSION = "2026-11-17.1"
+PRICES_VERSION = "2026-12-21.1"
 
 # input, output, cache write 5m, cache write 1h, cache read (USD / MTok)
 _FABLE_5_2 = (8.0, 40.0, 10.0, 16.0, 0.20)
@@ -33,6 +33,8 @@ _SONNET_4 = (3.0, 15.0, 3.75, 6.0, 0.30)
 CLAUDE = {
     "claude-fable-5-2": {"rates": _FABLE_5_2, "fast": 2.0, "geo": True},
     "claude-mythos-5-2": {"rates": _FABLE_5_2, "geo": True},
+    "claude-opus-5-6": {"rates": (4.0, 20.0, 5.0, 8.0, 0.20), "geo": True},
+    "claude-sonnet-5-6": {"rates": (2.0, 10.0, 2.5, 4.0, 0.10), "geo": True},
     "claude-opus-5-5": {"rates": (4.0, 20.0, 5.0, 8.0, 0.20), "fast": 2.0, "geo": True},
     "claude-sonnet-5-5": {"rates": (2.0, 10.0, 2.5, 4.0, 0.10), "geo": True},
     "claude-haiku-5-5": {"rates": (0.10, 0.50, 0.125, 0.20, 0.01), "geo": True,

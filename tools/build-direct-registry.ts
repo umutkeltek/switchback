@@ -123,6 +123,8 @@ const MODELS: ModelRow[] = [
 
   // Anthropic — output = 5x input across the line; all 1M context
   m("anthropic", "claude-fable-5-2", "R", 1_000_000, true, true, "native", 8.0, 40.0, 0.2, U.anthropic),
+  m("anthropic", "claude-opus-5-6", "R/G", 1_000_000, true, true, "native", 4.0, 20.0, 0.2, U.anthropic),
+  m("anthropic", "claude-sonnet-5-6", "G", 1_000_000, true, true, "native", 2.0, 10.0, 0.1, U.anthropic),
   m("anthropic", "claude-opus-5-5", "R/G", 1_000_000, true, true, "native", 4.0, 20.0, 0.2, U.anthropic),
   m("anthropic", "claude-sonnet-5-5", "G", 1_000_000, true, true, "native", 2.0, 10.0, 0.1, U.anthropic),
   m("anthropic", "claude-haiku-5-5", "F", 1_000_000, true, true, "native", 0.1, 0.5, 0.01, U.anthropic, ["prompts over 100K tokens: 5x input, output and cache rates"]),
