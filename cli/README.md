@@ -196,6 +196,8 @@ sb profile apply dsh-deepseek --json
 
 Claude provider modes (`claude-lmstudio`, `claude-zai`, `claude-neuralwatt`, etc.) default to isolated `--bare` mode. That keeps provider auth/base URL hermetic and avoids normal Claude user settings, OAuth/keychain preflight, hooks, plugins, skills, and MCP from hijacking local/provider routes.
 
+One exception, off by default: put a `review-hooks.json` (`{"hooks": {...}}`) in the lane's provider profile, and a headless review run (`-p` with a prompt that opens as a review task, or `--resume` of such a chat) starts without `--bare` and with only those hooks, so a hook can refuse commands to a reviewer. A prompt given only on stdin is not seen by this check.
+
 Opt into customizations explicitly:
 
 ```sh

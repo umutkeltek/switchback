@@ -4771,6 +4771,27 @@ fi
 print -r -- ", http_headers={\"x-switchback-lane-id\"=\"${lane}\", \"x-switchback-lane-revision\"=\"${revision}\", \"x-switchback-requested-effort\"=\"${effort}\"${profile_headers}}"
 }
 
+# True for a headless review run: the prompt opens like a review task, or --resume
+# names a chat whose saved prompt does.
+_claude_review_run() {
+  local chome="$1"; shift
+  (( ${argv[(Ie)-p]} || ${argv[(Ie)--print]} )) || return 1
+  local opening='(\[T3 Code:[^]]*\][[:space:]]*)?(Act as the review sub-agent for this task|[Yy]ou are (the|an?) [^.]{0,60}reviewer|[Rr]eview only)'
+  local arg id="" file
+  local -a files
+  for arg in "$@"; do
+    [[ "$arg" =~ "^[[:space:]]*${opening}" ]] && return 0
+  done
+  local -i i=${argv[(I)(--resume|-r)]}
+  (( i )) && id="${argv[i+1]:-}"
+  [[ "$id" =~ '^[0-9A-Fa-f-]{36}$' ]] || return 1
+  files=("$chome"/projects/*/"$id".jsonl(N))
+  for file in "${files[@]}"; do
+    head -c 400000 "$file" | grep -qE "\"(content|text)\":\"([[:space:]]|\\\\n)*${opening}" && return 0
+  done
+  return 1
+}
+
 _exec_claude_provider_mode() {
   local label="$1" base_url="$2" token="$3" opus_model="$4" sonnet_model="$5"
   local haiku_model="$6" default_model="$7" effort="$8" compact_window="$9"
@@ -4810,6 +4831,16 @@ case "$1" in
 
   local chome
   chome="$(_claude_provider_home "$label")" || return 1
+
+  # --bare skips every hook. When the lane has a review-hooks.json ({"hooks": {...}}),
+  # a review run starts without --bare and with only those hooks, so a hook can refuse
+  # commands to a reviewer. No such file, or not a review run: nothing changes.
+  local review_hooks="${SB_CLAUDE_REVIEW_HOOKS:-${chome}/review-hooks.json}"
+  if [[ "$use_bare" == "1" && -s "$review_hooks" ]] && _claude_review_run "$chome" "${pass_args[@]}"; then
+    use_bare=0
+  else
+    review_hooks=""
+  fi
 
   unset ANTHROPIC_API_KEY
   unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CCR_OAUTH_TOKEN_FILE
@@ -4878,7 +4909,18 @@ if [[ "$use_skills" == "1" || "$use_workflows" == "1" || "$rich" == "1" ]]; then
  setting_sources="user"
  fi
  provider_args+=(--setting-sources "$setting_sources")
- provider_args+=(--settings "${chome}/settings.json")
+local settings_file="${chome}/settings.json"
+if [[ -n "$review_hooks" ]]; then
+  local review_settings="${review_hooks:h}/review-settings.generated.json"
+  if ( umask 077; jq --slurpfile review "$review_hooks" '.hooks = $review[0].hooks' "$settings_file" > "${review_settings}.$$" ) \
+    && mv -f "${review_settings}.$$" "$review_settings"; then
+    settings_file="$review_settings"
+  else
+    rm -f "${review_settings}.$$"
+    print -r -- "sb: cannot read ${review_hooks}; this review run uses all hooks of ${settings_file} instead." >&2
+  fi
+fi
+ provider_args+=(--settings "$settings_file")
 if [[ "$use_skills" == "1" ]]; then
 local -a skill_dirs=()
 skill_dirs=("${(@f)$(_claude_provider_add_skill_dirs "$chome")}")
