@@ -33,6 +33,8 @@ REVIEW_CHAT=aaaaaaaa-1111-4bbb-8ccc-dddddddddd01
 BUILD_CHAT=aaaaaaaa-1111-4bbb-8ccc-dddddddddd02
 print -r -- '{"type":"user","message":{"role":"user","content":"Act as the review sub-agent for this task. Read it."}}' > "$CHOME/projects/demo/$REVIEW_CHAT.jsonl"
 print -r -- '{"type":"user","message":{"role":"user","content":"Fix the build. A note says: Act as the review sub-agent for this task."}}' > "$CHOME/projects/demo/$BUILD_CHAT.jsonl"
+BIG_CHAT=aaaaaaaa-1111-4bbb-8ccc-dddddddddd04
+{ cat "$CHOME/projects/demo/$REVIEW_CHAT.jsonl"; for _ in {1..6000}; do print -r -- '{"type":"assistant","message":{"role":"assistant","content":"a long review"}}'; done; } > "$CHOME/projects/demo/$BIG_CHAT.jsonl"
 
 failures=0
 launch() { ( _exec_claude_provider_mode review-test http://127.0.0.1:1 token m m m m high "" n d "$@" ) 2>/dev/null; }
@@ -53,6 +55,8 @@ expect hooks "one-off reviewer" -p "You are the one separate code reviewer for a
 expect hooks "review only" --print $'\nReview only. Do not edit.'
 expect hooks "a caller's --bare does not switch the hooks off" --bare -p "Act as the review sub-agent for this task."
 expect hooks "resume of a review chat" -p --resume "$REVIEW_CHAT" "write the verdict now"
+expect hooks "resume of a long review chat" -p --resume "$BIG_CHAT" "write the verdict now"
+expect hooks "resume written with =" -p --resume="$REVIEW_CHAT" "write the verdict now"
 expect bare "resume of a builder chat" -p --resume "$BUILD_CHAT" "go on"
 expect bare "resume of an unknown chat" -p --resume aaaaaaaa-1111-4bbb-8ccc-dddddddddd03 "go on"
 expect bare "builder" -p "Act as the implementation sub-agent for this task. Review only the plan."

@@ -4781,13 +4781,15 @@ _claude_review_run() {
   local -a files
   for arg in "$@"; do
     [[ "$arg" =~ "^[[:space:]]*${opening}" ]] && return 0
+    [[ "$arg" == --resume=* ]] && id="${arg#--resume=}"
   done
   local -i i=${argv[(I)(--resume|-r)]}
   (( i )) && id="${argv[i+1]:-}"
   [[ "$id" =~ '^[0-9A-Fa-f-]{36}$' ]] || return 1
   files=("$chome"/projects/*/"$id".jsonl(N))
   for file in "${files[@]}"; do
-    head -c 400000 "$file" | grep -qE "\"(content|text)\":\"([[:space:]]|\\\\n)*${opening}" && return 0
+    # Not a pipe: grep -q stops early, and pipefail would turn that into "no match".
+    grep -qE "\"(content|text)\":\"([[:space:]]|\\\\n)*${opening}" < <(head -c 400000 "$file") && return 0
   done
   return 1
 }
