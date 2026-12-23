@@ -4576,9 +4576,9 @@ for line in iter(sys.stdin.readline, ""):
     except ValueError:
         continue
     if frame.get("type") == "control_request":
-        first = frame.get("request", {}).get("subtype") == "initialize"
-        body = {"commands": [], "agents": [], "models": [], "account": {}, "output_style": "default",
-                "available_output_styles": ["default"]} if first else {}
+        body = {"initialize": {"commands": [], "agents": [], "models": [], "account": {}, "output_style": "default",
+                               "available_output_styles": ["default"]},
+                "mcp_set_servers": {"added": [], "removed": [], "errors": {}}}.get(frame.get("request", {}).get("subtype"), {})
         say(type="control_response", response={"subtype": "success", "request_id": frame.get("request_id"), "response": body})
     elif frame.get("type") == "user":
         extra = {"user_message_uuid": frame["uuid"]} if frame.get("uuid") else {}

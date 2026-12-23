@@ -139,10 +139,10 @@ export FAKE_USED=100
 out="$(start claude --resume abc)"; rc=$?
 [[ $rc == 75 && "$out" == *"100% used"* ]] && ok "100% used refuses a resumed chat" || fail "resume at 100%: rc=$rc out=$out"
 # T3 shows only the stream-json protocol, so the reason must be the result of its first message.
-frames=$'{"type":"control_request","request_id":"r1","request":{"subtype":"initialize"}}\n{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}'
+frames=$'{"type":"control_request","request_id":"r1","request":{"subtype":"initialize"}}\n{"type":"control_request","request_id":"r2","request":{"subtype":"mcp_set_servers","servers":{}}}\n{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}'
 out="$(print -r -- "$frames" | zsh -c "source '$SB'; _zai_background_slot claude --input-format stream-json --session-id s1; print ran" 2>/dev/null)"; rc=$?
-[[ $rc == 75 ]] && print -r -- "$out" | jq -se 'length == 2 and .[0].response.request_id == "r1" and .[1].is_error
-    and .[1].session_id == "s1" and (.[1].result | test("^API Error: z.ai start refused: .*100% used.*Next good time"))' >/dev/null \
+[[ $rc == 75 ]] && print -r -- "$out" | jq -se 'length == 3 and .[0].response.request_id == "r1" and .[1].response.response.errors == {}
+    and .[2].is_error and .[2].session_id == "s1" and (.[2].result | test("^API Error: z.ai start refused: .*100% used.*Next good time"))' >/dev/null \
   && ok "a stream-json caller reads the reason as its result" || fail "stream refusal: rc=$rc out=$out"
 export FAKE_USED=unreadable
 out="$(start claude)"; rc=$?
