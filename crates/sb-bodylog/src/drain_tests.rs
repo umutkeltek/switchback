@@ -8,12 +8,14 @@ struct Store {
     root: PathBuf,
     config: BodyLoggerConfig,
     logger: Option<BodyLogger>,
-    source: PathBuf,
+    /// The sealed segments in the order the drain takes them. Usually one; two when
+    /// the recording ran across a rotation (every 15 minutes of the clock).
+    sources: Vec<PathBuf>,
 }
 
 impl Store {
-    /// One sealed spool segment with [`BODIES`] bodies, recorded while the archive
-    /// drive (`mount`) was away; the drive is there when this returns.
+    /// [`BODIES`] bodies in sealed spool segments, recorded while the archive drive
+    /// (`mount`) was away; the drive is there when this returns.
     fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
             "sb-drain-{tag}-{}-{}",
@@ -30,7 +32,7 @@ impl Store {
         };
         fs::write(root.join("mount"), b"offline").unwrap();
         let logger = BodyLogger::new(config.clone()).unwrap();
-        let mut source = PathBuf::new();
+        let mut sources = Vec::new();
         for n in 0..BODIES {
             let record = logger
                 .record(BodyEventInput {
@@ -45,16 +47,18 @@ impl Store {
                     body: body(n),
                 })
                 .unwrap();
-            source = PathBuf::from(record.archive_path);
+            sources.push(PathBuf::from(record.archive_path));
         }
         logger.seal_active().unwrap();
+        sources.sort();
+        sources.dedup();
         fs::remove_file(root.join("mount")).unwrap();
         fs::create_dir_all(&config.archive_root).unwrap();
         Self {
             root,
             config,
             logger: Some(logger),
-            source,
+            sources,
         }
     }
 
@@ -66,8 +70,22 @@ impl Store {
         Connection::open(&self.logger().index_path).unwrap()
     }
 
-    fn rows_at_source(&self, table: &str) -> i64 {
-        rows_at(&self.index(), table, &self.source)
+    /// The segment the drain takes first, so the one the drive goes away under.
+    fn first_source(&self) -> &Path {
+        &self.sources[0]
+    }
+
+    fn listed_segments(&self) -> Vec<PathBuf> {
+        let index = self.index();
+        let mut listed = index
+            .prepare("SELECT segment_path FROM body_segments ORDER BY segment_path")
+            .unwrap();
+        let paths = listed
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|path| PathBuf::from(path.unwrap()))
+            .collect();
+        paths
     }
 
     fn drain(&self, conn: &mut Connection) -> Result<u64> {
@@ -99,7 +117,7 @@ impl Store {
     ) -> Result<u64> {
         let mut conn = open_index_connection_for_maintenance(&self.logger().index_path).unwrap();
         let before = self.index();
-        let source = self.source.clone();
+        let source = self.first_source().to_path_buf();
         let (mount, away) = (self.root.join("mount"), self.root.join("mount-away"));
         conn.commit_hook(Some(move || {
             if !away.exists() && when(&before, &source) {
@@ -117,9 +135,13 @@ impl Store {
         fs::rename(self.root.join("mount-away"), self.root.join("mount")).unwrap();
     }
 
-    fn finish_draining(&self) -> Result<u64> {
+    fn assert_drain_finishes(&self) {
         let mut conn = open_index_connection_for_maintenance(&self.logger().index_path).unwrap();
-        self.drain(&mut conn)
+        let drained = self.drain(&mut conn).unwrap();
+        assert_eq!(drained, self.sources.len() as u64, "every segment drains");
+        for source in &self.sources {
+            assert!(!source.exists(), "{} is left", source.display());
+        }
     }
 
     fn rebuild_index(&mut self) {
@@ -132,8 +154,10 @@ impl Store {
     }
 
     fn assert_source_kept(&self) {
-        assert!(self.source.exists(), "the last reachable copy was removed");
-        assert!(segment_manifest_path(&self.source).exists());
+        for source in &self.sources {
+            assert!(source.exists(), "the last reachable copy was removed");
+            assert!(segment_manifest_path(source).exists());
+        }
     }
 
     fn assert_every_body_reads(&self) {
@@ -187,19 +211,16 @@ fn a_drive_gone_between_two_pieces_stops_the_drain_and_keeps_the_source() {
     let error = store.drain_losing_the_drive(first_piece).unwrap_err();
     assert!(error.to_string().contains("source is kept"), "{error}");
     store.assert_source_kept();
-    assert_eq!(store.rows_at_source("body_blobs"), 0, "first piece moved");
-    let listed: String = store
-        .index()
-        .query_row("SELECT segment_path FROM body_segments", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(Path::new(&listed), store.source, "the segment did not move");
+    assert_eq!(
+        rows_at(&store.index(), "body_blobs", store.first_source()),
+        0,
+        "first piece moved"
+    );
+    assert_eq!(store.listed_segments(), store.sources, "no segment moved");
 
     store.drive_returns();
     store.assert_every_body_reads();
-    assert_eq!(store.finish_draining().unwrap(), 1);
-    assert!(!store.source.exists());
+    store.assert_drain_finishes();
     store.assert_every_body_reads();
 }
 
@@ -214,8 +235,7 @@ fn a_drive_gone_at_the_closing_transaction_keeps_the_source() {
 
     store.drive_returns();
     store.assert_every_body_reads();
-    assert_eq!(store.finish_draining().unwrap(), 1);
-    assert!(!store.source.exists());
+    store.assert_drain_finishes();
     store.assert_every_body_reads();
 }
 
@@ -249,8 +269,7 @@ fn an_index_rebuilt_while_both_copies_exist_reads_every_body() {
         store.drive_returns();
         store.rebuild_index();
         store.assert_every_body_reads();
-        assert_eq!(store.finish_draining().unwrap(), 1);
-        assert!(!store.source.exists());
+        store.assert_drain_finishes();
         store.assert_every_body_reads();
     }
 }
@@ -264,8 +283,7 @@ fn an_empty_new_drive_gets_a_new_copy_from_the_kept_source() {
         let store = Store::new(tag);
         store.drain_losing_the_drive(when).unwrap_err();
         fs::create_dir_all(&store.config.archive_root).unwrap();
-        assert_eq!(store.finish_draining().unwrap(), 1);
-        assert!(!store.source.exists());
+        store.assert_drain_finishes();
         store.assert_every_body_reads();
     }
 }
@@ -278,14 +296,13 @@ fn a_recovery_between_the_stop_and_the_next_drain_does_not_block_it() {
         .unwrap_err();
     store.drive_returns();
     store.logger().recover_segments_now().unwrap();
-    assert_eq!(store.finish_draining().unwrap(), 1);
-    assert!(!store.source.exists());
+    store.assert_drain_finishes();
     store.assert_every_body_reads();
-    let segments: i64 = store
-        .index()
-        .query_row("SELECT COUNT(*) FROM body_segments", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(segments, 1, "one segment, listed once");
+    assert_eq!(
+        store.listed_segments().len(),
+        store.sources.len(),
+        "every segment is listed once"
+    );
 }
 
 #[test]
@@ -306,7 +323,7 @@ fn a_row_that_arrives_after_the_lists_are_read_moves_with_the_segment() {
              END;",
         )
         .unwrap();
-    assert_eq!(store.finish_draining().unwrap(), 1);
+    store.assert_drain_finishes();
     let late: i64 = store
         .index()
         .query_row(
@@ -316,7 +333,8 @@ fn a_row_that_arrives_after_the_lists_are_read_moves_with_the_segment() {
         )
         .unwrap();
     assert_eq!(late, 1, "the late row never arrived");
-    assert!(!store.source.exists());
-    assert_eq!(store.rows_at_source("body_events"), 0);
-    assert_eq!(store.rows_at_source("body_blobs"), 0);
+    for source in &store.sources {
+        assert_eq!(rows_at(&store.index(), "body_events", source), 0);
+        assert_eq!(rows_at(&store.index(), "body_blobs", source), 0);
+    }
 }
