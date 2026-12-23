@@ -4498,6 +4498,11 @@ _zai_start_kind() {
   if _zai_background_run "$client" "$@"; then print background; return; fi
   if [[ "$client" == claude ]]; then
     if (( ${argv[(Ie)--no-session-persistence]} )); then print none; return; fi
+    # The launch wrappers put sb's own options before what the caller typed.
+    while [[ "${1:-}" == (--mcp*|--with-mcp*|--all-mcp|--no-mcp|--skills|--with-skills|--no-skills|--workflows|--with-workflows|--no-workflows|--rich|--full|--bare|--no-bare) ]]; do
+      [[ "$1" == (--mcp-servers|--mcp-server) ]] && (( $# >= 2 )) && shift
+      shift
+    done
     case "${1:-}" in
       -v|--version|-h|--help|mcp|auth|doctor|update|install|plugin|config|setup-token|agents) print none; return ;;
     esac

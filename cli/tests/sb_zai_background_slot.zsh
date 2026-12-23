@@ -102,7 +102,7 @@ out="$(start "${T3_START[@]}")"; rc=$?
   && ok "second worker is refused at once" || fail "second worker: rc=$rc out=$out"
 out="$(start "${T3_START[@]}" --resume abc)"; rc=$?
 [[ $rc == 75 && "$out" == *"another z.ai worker"* ]] && ok "a resumed chat is refused too while another runs" || fail "resume while held: rc=$rc out=$out"
-for free in "claude --version" "claude --no-session-persistence --input-format stream-json" "codex app-server"; do
+for free in "claude --version" "claude --workflows --mcp-all --skills --version" "claude --mcp-servers a,b mcp list" "claude --no-session-persistence --input-format stream-json" "codex app-server"; do
   [[ "$(start ${=free})" == ran ]] && ok "starts no worker, never refused: $free" || fail "should pass: $free"
 done
 out="$( SB_ZAI_BG_GATE=0 zsh -c "source '$SB'; _zai_background_slot claude -p x; print ran" 2>&1 )"
