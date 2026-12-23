@@ -6,6 +6,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 CLI_ROOT="${0:A:h:h}"
 INSTALLER="${CLI_ROOT}/install.sh"
+unset CLAUDE_CODE_CERT_STORE
 export HOME="${TMPDIR}/home"
 export SWITCHBACK_RUNTIME_ROOT="${HOME}/.switchback"
 export PREFIX="${HOME}/.local/bin"
@@ -68,6 +69,7 @@ set -euo pipefail
   print -r -- "NO_PROXY=${NO_PROXY:-}"
   print -r -- "no_proxy=${no_proxy:-}"
   print -r -- "NODE_EXTRA_CA_CERTS=${NODE_EXTRA_CA_CERTS:-}"
+  print -r -- "CLAUDE_CODE_CERT_STORE=${CLAUDE_CODE_CERT_STORE:-}"
 } >> "${FAKE_CLAUDE_LOG:?FAKE_CLAUDE_LOG is required}"
 FAKE_CLAUDE
 chmod +x "$vendor_binary"
@@ -189,6 +191,7 @@ claude_log="$(cat "$FAKE_CLAUDE_LOG")"
 assert_contains "$claude_log" "args=--resume captured-mode-d"
 assert_contains "$claude_log" "HTTPS_PROXY=http://127.0.0.1:18780"
 assert_contains "$claude_log" "NODE_EXTRA_CA_CERTS=$MODE_D_CA"
+assert_contains "$claude_log" "CLAUDE_CODE_CERT_STORE=bundled"
 launchctl_log="$(cat "$FAKE_LAUNCHCTL_LOG")"
 assert_contains "$launchctl_log" "ai.switchback.mode-d"
 [[ "$launchctl_log" != *"kickstart -k"* ]] || fail "automatic startup reset an in-progress Mode D cold start"
