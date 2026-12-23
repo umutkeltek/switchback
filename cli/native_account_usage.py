@@ -13,6 +13,8 @@ import native_claude_key_usage as key_usage
 
 SCHEMA = "switchback/account-usage@1"
 FRESH_SECONDS = 900
+OPENCODE_GO_CONSOLE = "opencode/console"
+OPENCODE_GO_SLOT = "opencode-go"
 # Coverage reason for a configured family that no collector can observe; it is never scheduled.
 NO_COLLECTOR = "no_usage_collector"
 ALIASES = {"zai-coding": "zai", "zai-coding-headroom": "zai",
@@ -142,6 +144,37 @@ def signin_current(windows, now):
                 and sampled is not None and -30 <= now - sampled <= FRESH_SECONDS):
             return True
     return False
+
+
+def matching_default_windows(fs, binding, timeout):
+    from native_account_catalog import claude_binding
+
+    def read():
+        data = object_value(fs.read_json(Path.home() / ".claude.json"))
+        identity = object_value(data.get("oauthAccount"))
+        if claude_binding(identity.get("accountUuid"), identity.get("organizationUuid")) != binding:
+            return None
+        return claude_windows(data, binding["account_uuid"], time.time())
+
+    def current(windows):
+        cutoff = time.time() - getattr(fs, "usage_snapshot_ms", 60000) / 1000
+        return any(w["name"] == "seven_day" and w["state"] == "fresh"
+                   and (timestamp(w["sampled_at"]) or 0) >= cutoff for w in windows or [])
+
+    try:
+        windows = read()
+        if windows is None:
+            return []
+        if not current(windows):
+            refresh = getattr(fs, "refresh_quota", None)
+            if not refresh or not refresh(Path.home() / ".claude", min(timeout, 45), propagate_cancel=True):
+                return []
+            windows = read()
+        return windows if current(windows) else []
+    except InterruptedError as exc:
+        raise Refusal("usage refresh cancelled") from exc
+    except (Refusal, OSError, ValueError):
+        return []
 
 
 def model_slug(display):
@@ -449,6 +482,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                         row["observed_at"] = previous.get("observed_at")
                         if previous.get("source") == key_usage.SOURCE:
                             row["source"] = key_usage.SOURCE
+                        elif previous.get("usage_profile") == "default":
+                            row["usage_profile"] = "default"
                 elif published and row["identity_state"] == "unknown" and previous.get("source") == key_usage.SOURCE:
                     # The sign-in is gone; the last key reading is still this slot's published observation.
                     row["windows"] = previous.get("windows", [])
@@ -456,6 +491,16 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                     row["source"] = key_usage.SOURCE
                 else:
                     error = "identity_mismatch"
+                if (not published and native_refresh is None and row["enabled"] and key_path is not None and
+                        row["identity_state"] == "matched" and not default_home(native, home) and
+                        (error or not signin_current(row["windows"], time.time()))):
+                    alternate = matching_default_windows(fs, binding, timeout)
+                    if alternate:
+                        row["windows"] = alternate
+                        row["usage_profile"] = "default"
+                        error = None
+                        if isinstance(getattr(args, "_current_rows", None), set):
+                            args._current_rows.add((native, slot.name))
                 row["observed_at"] = next((w["sampled_at"] for w in row["windows"] if w.get("sampled_at")), row["observed_at"])
                 # The sign-in reading stays first. Only when it failed or is old, and a key is configured
                 # for this slot, one small key call reads the windows instead.
@@ -597,7 +642,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
         direct_rows.append(row)
     rows += direct_rows
     families -= DIRECT_FAMILIES
-    vendor_rows = [x for x in account_rows(cached) if str(x.get("source", "")).startswith("codexbar/")]
+    vendor_rows = [x for x in account_rows(cached) if str(x.get("source", "")).startswith("codexbar/")
+                   or (x.get("provider") == "opencodego" and x.get("source") == OPENCODE_GO_CONSOLE)]
     # Retire old local quota estimates on reads too, before the next refresh.
     for row in vendor_rows:
         if row.get("provider") == "opencodego" and row.get("source") == "codexbar/local":
@@ -613,6 +659,28 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                 vendor_rows = [x for x in vendor_rows if x.get("provider") != "codex"] + history
         except (OSError, ValueError, Refusal):
             coverage.append({"provider": "codex", "state": "unavailable", "reason": "history_unreadable"})
+    console_error = None
+    if args.refresh and "opencodego" in families and should_refresh(args, "opencodego"):
+        # The OpenCode console meter needs only the plan key the OpenCode CLI holds; CodexBar
+        # stays the fallback because it needs a browser session for the same numbers.
+        from provider_account_usage import collect_opencode_go
+        settings = next((x for x in collectors if isinstance(x, dict) and x.get("id") == "opencodego"), {})
+        try:
+            sampled = time.time()
+            go_windows, go_notes = collect_opencode_go(Path.home(), timeout, sampled, window)
+            row = {"provider": "opencodego", "slot": OPENCODE_GO_SLOT, "source": OPENCODE_GO_CONSOLE,
+                   "credential_ref": "opencode-cli:auth.json#opencode-go", "observed_at": iso(sampled),
+                   "windows": go_windows, "balances": [],
+                   "notes": go_notes + ["OpenCode console plan meter; key from the OpenCode CLI."]}
+            workspace = label(settings.get("workspaceID") or os.environ.get("CODEXBAR_OPENCODEGO_WORKSPACE_ID"))
+            if workspace:
+                row["workspace_ref"] = workspace
+            vendor_rows = [x for x in vendor_rows if x.get("provider") != "opencodego"] + [row]
+            families.discard("opencodego")
+            rows += [row]
+        except UsageError as failure:
+            if str(failure) != "credential_unavailable":
+                console_error = "opencode_console_" + str(failure)
     bridge_available = shutil.which("codexbar") if args.refresh else None
     if args.refresh and not bridge_available:
         for family in sorted(families):
@@ -656,6 +724,8 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
             if fresh:
                 vendor_rows = [x for x in vendor_rows if x.get("provider") != family] + fresh
             else:
+                if family == "opencodego" and console_error:
+                    error = console_error
                 coverage.append({"provider": family, "state": "unavailable", "reason": error or "no_usage_source"})
                 for row in vendor_rows:
                     if row.get("provider") == family:

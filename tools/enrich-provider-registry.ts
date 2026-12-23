@@ -1881,6 +1881,8 @@ const DIRECT_PROVIDER_RESEARCH: Record<string, Json> = {
     provenance: [source("https://developers.openai.com/api/docs/models", "model_docs", "GPT-5.5 model context, max output, reasoning, and tool surface.")],
   },
   "anthropic/claude-fable-5-2": claude5Research("high"),
+  "anthropic/claude-opus-5-6": claude5Research("medium"),
+  "anthropic/claude-sonnet-5-6": claude5Research("medium"),
   "anthropic/claude-opus-5-5": claude5Research("medium"),
   "anthropic/claude-sonnet-5-5": claude5Research("high"),
   "anthropic/claude-haiku-5-5": claude5Research("medium"),

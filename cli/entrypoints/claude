@@ -143,6 +143,12 @@ if [[ ! -x "$real_claude" || "${real_claude:A}" == "${0:A}" ]]; then
   exit 127
 fi
 
+# Claude's own certificate list is enough: the capture CA arrives through
+# NODE_EXTRA_CA_CERTS. Reading the system store as well sends every certificate
+# in the keychain through the one per-user trustd queue on each start (674
+# requests on 2026-12-23), and that queue stalled the whole Mac session.
+export CLAUDE_CODE_CERT_STORE="${CLAUDE_CODE_CERT_STORE:-bundled}"
+
 # This is the only uncaptured bypass and is deliberately explicit.
 if [[ "${CLAUDE_NATIVE_DIRECT:-}" == "1" ]]; then
   exec "$real_claude" "$@"

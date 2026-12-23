@@ -196,6 +196,8 @@ sb profile apply dsh-deepseek --json
 
 Claude provider modes (`claude-lmstudio`, `claude-zai`, `claude-neuralwatt`, etc.) default to isolated `--bare` mode. That keeps provider auth/base URL hermetic and avoids normal Claude user settings, OAuth/keychain preflight, hooks, plugins, skills, and MCP from hijacking local/provider routes.
 
+One exception, off by default: put a `review-hooks.json` (`{"hooks": {...}}`) in the lane's provider profile, and a headless review run (`-p` with a prompt that opens as a review task, or `--resume` of such a chat) starts without `--bare` and with only those hooks, so a hook can refuse commands to a reviewer. A prompt given only on stdin is not seen by this check.
+
 Opt into customizations explicitly:
 
 ```sh
@@ -488,14 +490,16 @@ sb claude --provider zai [args]    # Claude Code → verbatim Anthropic tap → 
 sb codex  --provider zai [args]    # Codex → engine (Responses→Chat) → provider
 ```
 
-**z.ai background slot.** The z.ai coding plan caps how many requests run at once on
-one key (HTTP 429, error 1302). Every *background* run on the z.ai lane — Claude with
-`-p`/`--print`, Codex `exec`/`e`/`review`, Headroom or `-direct`, whichever wrapper
-started it — takes one shared lock (`$SB_STATE/zai-background.lock`) and holds it until
-it exits, so background work runs one at a time and interactive sessions (Claude without
-`-p`, a Codex app-server) never wait. A waiting run prints that it is in line and waits
-up to `SB_ZAI_BG_WAIT` seconds (default 3600; a caller's own timeout ends it sooner),
-then exits 75. `SB_ZAI_BG_GATE=0` turns the slot off; `SB_ZAI_BG_LOCK` moves it.
+**z.ai start rule.** The z.ai coding plan caps how many requests run at once on one key
+(HTTP 429, error 1302). Every z.ai worker, whichever wrapper started it, takes one of
+`SB_ZAI_SLOTS` slots (default 2) and holds it until it exits. A slot is a lock file:
+`$SB_STATE/zai-background.lock`, then `.2`, `.3`. When every slot is taken, a *background*
+run (Claude with `-p`/`--print`, Codex `exec`/`e`/`review`) waits in line up to
+`SB_ZAI_BG_WAIT` seconds (default 3600; a caller's own timeout ends it sooner), then exits
+75. Any other start is refused at once with the reason and exit 75. A new worker is also
+refused when the 5-hour window is `SB_ZAI_MAX_USED_PCT` (default 50) or more used; an
+unreadable meter lets it start. A server that carries many chats asks per chat with
+`sb zai-slot hold`. `SB_ZAI_BG_GATE=0` turns the rule off; `SB_ZAI_BG_LOCK` moves the files.
 
 Two transports, picked automatically per agent:
 
@@ -597,7 +601,13 @@ default account.
 A Claude browser sign-in ends after a while; a key made with `claude setup-token`
 lasts longer but `/usage` gives no limits with it. When a slot's sign-in reading
 fails or is older than the 15-minute trust window, and a key is configured for that
-slot, the refresh makes one small call on the cheapest model with the key in an
+slot, the collector first checks for a current signed-in default profile with
+the same account and organization. Only refreshes may run its native `/usage`
+command. The collector verifies the identity again and checks the usage
+snapshot belongs to that account. Results retain their own timestamps and
+model-scoped weeks under the existing slot, marked `usage_profile: default`.
+A read without refresh only returns the published observation. If that lookup
+also fails, the refresh makes one small call on the cheapest model with the key in an
 empty settings folder and reads the 5-hour and weekly windows from its
 `rate_limit_event`. Such a row has source `native/claude-key`. A limit reply is a
 reading (no room until the reset), not an error. The key call shows no

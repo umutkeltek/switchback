@@ -21,6 +21,8 @@ jq -e '
   and (claude("claude-sonnet-4-5") | length == 1)
   and (retired("claude-sonnet-4-5") | length == 1
     and .[0].status == "retired" and (.[0].note | contains("claude-sonnet-5-5")))
+  and current("claude-opus-5-6")
+  and current("claude-sonnet-5-6")
   and current("claude-opus-5-5")
   and current("claude-sonnet-5-5")
   and current("claude-haiku-5-5")

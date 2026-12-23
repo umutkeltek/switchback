@@ -785,6 +785,7 @@ def main():
         from types import SimpleNamespace
         from native_account_usage import report, render
         fs = SimpleNamespace(read_json=read_json, write_json=write_json, safe_dir=safe_dir, lock=lock, clean_env=clean_env,
+                             refresh_quota=refresh_quota, usage_snapshot_ms=VENDOR_USAGE_SNAPSHOT_MS,
                              valid_name=lambda v: isinstance(v, str) and NAME.fullmatch(v) is not None)
         result = report(args, os.path.realpath(runtime), sb, fs)
         # Operator-recorded prepaid credit: an estimate added after the cached observations, never saved in them.

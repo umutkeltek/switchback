@@ -222,6 +222,73 @@ class GoZenTests(unittest.TestCase):
         self.assertEqual(set(usage.refresh_groups(zen)), {"opencodego/*"})
         self.assertEqual([x["provider"] for x in zen["coverage"]], ["opencodezen"])
 
+class GoConsoleMeterTests(unittest.TestCase):
+    now = GoZenTests.now
+    key = "fixture-go-plan-key-0123456789"
+    wire, query, run_report, services = GoZenTests.wire, GoZenTests.query, GoZenTests.run_report, GoZenTests.services
+
+    def setUp(self):
+        GoZenTests.setUp(self)
+        import provider_account_usage as pau
+        self.pau = pau
+        auth = self.root / ".local/share/opencode"
+        auth.mkdir(parents=True)
+        (auth / "auth.json").write_text(json.dumps({"opencode-go": {"type": "api", "key": self.key}}))
+        self.console_calls = []
+        self.console_error = None
+        transport = patch.object(pau, "https_json", side_effect=self.console)
+        transport.start()
+        self.addCleanup(transport.stop)
+
+    def console(self, host, path, token, timeout):
+        self.console_calls.append((host, path, token == self.key))
+        if self.console_error:
+            raise self.pau.UsageError(self.console_error)
+        return {"access": {"startsAt": usage.iso(self.now - 86_400),
+            "meters": {"fiveHour": {"resetsAt": usage.iso(self.now + 600), "limitMicroCents": "1200000000",
+                                    "usedMicroCents": "770528659"},
+                       "week": {"resetsAt": usage.iso(self.now + 3_600), "limitMicroCents": "3000000000",
+                                "usedMicroCents": "782080326"},
+                       "month": {"resetsAt": usage.iso(self.now + 29 * 86_400), "limitMicroCents": "6000000000",
+                                 "usedMicroCents": "5249141063"}}}}
+
+    def test_console_meter_is_read_first_and_codexbar_is_not_asked(self):
+        result = self.run_report(refresh=True)
+        go = self.services(result)["opencodego"]
+        self.assertEqual(self.console_calls, [("opencode.ai", "/console/api/go/status", True)])
+        self.assertEqual(self.calls, [])
+        self.assertEqual((go["slot"], go["source"]), ("opencode-go", "opencode/console"))
+        self.assertEqual([(w["name"], w["used_percent"], w["window_minutes"], w["state"]) for w in go["windows"]],
+                         [("five_hour", 64.21, 300, "fresh"), ("seven_day", 26.07, 10080, "fresh"),
+                          ("monthly", 87.49, 43200, "fresh")])
+        self.assertNotIn(self.key, json.dumps(result))
+        saved = (self.root / "state/account-usage.json").read_text()
+        self.assertNotIn(self.key, saved)
+        reread = self.services(self.run_report())["opencodego"]
+        self.assertEqual([round(w["remaining_percent"], 2) for w in reread["windows"]], [35.79, 73.93, 12.51])
+
+    def test_console_failure_falls_back_to_codexbar(self):
+        self.console_error = "authentication_required"
+        go = self.services(self.run_report(refresh=True))["opencodego"]
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(go["source"].startswith("codexbar/"))
+
+    def test_both_failing_keeps_the_dated_reading_and_names_the_console_reason(self):
+        self.run_report(refresh=True)
+        self.now_value += 60
+        self.console_error = "authentication_required"
+        self.error = "source_error"
+        go = self.services(self.run_report(refresh=True))["opencodego"]
+        self.assertEqual(go["source"], "opencode/console")
+        self.assertEqual(go["observed_at"], usage.iso(self.now))
+        self.assertEqual(go["refresh_error"], "opencode_console_authentication_required")
+
+    def test_payload_without_meters_is_rejected(self):
+        for payload in ({}, {"access": {}}, {"access": {"meters": {"fiveHour": {"limitMicroCents": 0}}}}):
+            with self.subTest(payload=payload):
+                with self.assertRaises(self.pau.UsageError):
+                    self.pau.parse_opencode_go(payload, self.now, usage.window)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,6 +91,9 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(prices.claude_cost_nanos("claude-opus-5-5", 0, 1_000_000, 0, 0, 0), 5_000_000_000)
         self.assertEqual(prices.claude_cost_nanos("claude-opus-5-5", 0, 0, 1_000_000, 0, 0), 8_000_000_000)
         self.assertEqual(prices.claude_cost_nanos("claude-opus-5-5", 0, 0, 0, 1_000_000, 0), 200_000_000)
+        for opus in ("claude-opus-5-6", "claude-opus-5-5"):
+            self.assertEqual(prices.claude_cost_nanos(opus, 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000), 37_200_000_000)
+        self.assertEqual(prices.claude_cost_nanos("claude-sonnet-5-6", 1_000_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000), 18_600_000_000)
         # Codex: input_tokens include cached ones; cached and written tokens get their own rate.
         self.assertEqual(prices.codex_cost_nanos("gpt-6.1-sol", 1_000, 0, 0, 0), 2_000_000)
         self.assertEqual(prices.codex_cost_nanos("gpt-6.1-sol", 0, 0, 1_000, 0), 100_000)

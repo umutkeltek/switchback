@@ -453,6 +453,87 @@ class KeyUsageTests(unittest.TestCase):
         with patch.object(usage, "query", side_effect=query), patch.object(Path, "home", return_value=self.root):
             return usage.report(args, self.root, "fixture-sb", self.fs)["accounts"][0]
 
+    def default_profile(self, age=30, **changes):
+        data = native.read_json(self.home / ".claude.json")
+        data["cachedUsageUtilization"]["fetchedAtMs"] = (self.now - age) * 1000
+        data["oauthAccount"].update(changes)
+        native.write_json(self.root / ".claude.json", data)
+
+    def test_matching_default_reports_the_scoped_week_without_a_key_call(self):
+        self.default_profile()
+        row = self.report()
+        self.assertEqual(row["usage_profile"], "default")
+        self.assertEqual(row["source"], "native/claude")
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn("refresh_error", row)
+        self.assertEqual(row["observed_at"], usage.iso(self.now - 30))
+        self.assertEqual([w["remaining_percent"] for w in row["windows"]], [60, 50, 63])
+        self.default_profile(organizationUuid="different")
+        saved = self.report(refresh=False)
+        self.assertEqual(saved["windows"], row["windows"])
+        self.assertEqual(saved["usage_profile"], "default")
+        self.assertEqual(self.calls(), [])
+
+    def test_failed_signin_without_a_key_cannot_borrow_a_good_reading(self):
+        self.default_profile()
+        native.write_json(self.config, {"schema": key_usage.CONFIG_SCHEMA, "slots": {}})
+        row = self.report()
+        self.assertFalse(row["usage_key_configured"])
+        self.assertNotIn("usage_profile", row)
+        self.assertEqual(row["refresh_error"], "native_usage_unavailable")
+        self.assertNotEqual(row["state"], "fresh")
+        self.assertEqual(self.calls(), [])
+
+    def test_cancelled_default_refresh_never_starts_a_key_call(self):
+        def cancel(home, timeout, propagate_cancel):
+            self.assertTrue(propagate_cancel)
+            raise InterruptedError("quota refresh cancelled")
+        self.fs.refresh_quota = cancel
+        self.default_profile(86400)
+        with self.assertRaisesRegex(usage.Refusal, "usage refresh cancelled"):
+            self.report()
+        self.assertEqual(self.calls(), [])
+
+    def test_other_identity_or_wrong_cache_never_replaces_the_key(self):
+        for change in ({"organizationUuid": "other"}, {"accountUuid": "other"}, {}):
+            self.default_profile(**change)
+            if not change:
+                data = native.read_json(self.root / ".claude.json")
+                data["cachedUsageUtilization"]["accountUuid"] = "other"
+                native.write_json(self.root / ".claude.json", data)
+            self.assertEqual(self.report()["source"], key_usage.SOURCE)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_default_refresh_rechecks_identity_and_observation(self):
+        calls = []
+        def refresh(home, timeout, propagate_cancel=False):
+            calls.append(home)
+            self.default_profile(1)
+            return True
+        self.fs.refresh_quota = refresh
+        self.default_profile(86400)
+        self.report(refresh=False)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.report()["usage_profile"], "default")
+        self.assertEqual(calls, [self.root / ".claude"])
+        self.assertEqual(self.calls(), [])
+        for update in (lambda: self.default_profile(1, organizationUuid="different"),
+                       lambda: self.default_profile(86400)):
+            self.default_profile(86400)
+            self.fs.refresh_quota = lambda home, timeout, propagate_cancel=False: update() or True
+            self.assertEqual(self.report()["source"], key_usage.SOURCE)
+
+    def test_managed_usage_wins_and_a_broken_default_preserves_key_fallback(self):
+        self.signin(age=10, fable=81)
+        self.default_profile(1)
+        data = native.read_json(self.root / ".claude.json")
+        data["cachedUsageUtilization"]["utilization"]["limits"][0]["percent"] = 15
+        native.write_json(self.root / ".claude.json", data)
+        self.assertEqual(self.report(account={"quota_current": True})["windows"][2]["used_percent"], 81)
+        (self.root / ".claude.json").write_text("broken")
+        self.signin(age=86400)
+        self.assertEqual(self.report()["source"], key_usage.SOURCE)
+
     def test_failed_signin_reads_windows_from_one_key_call(self):
         row = self.report()
         self.assertEqual((row["source"], row["state"]), (key_usage.SOURCE, "fresh"))

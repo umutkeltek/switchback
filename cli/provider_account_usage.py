@@ -13,6 +13,7 @@ import re
 import socket
 import ssl
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 FAMILIES = {"zai": "zai", "zai-coding": "zai", "zai-coding-headroom": "zai",
@@ -29,7 +30,9 @@ HOSTS = {"zai": {"global": "api.z.ai", "cn": "open.bigmodel.cn"},
          "openrouter": {"global": "openrouter.ai"},
          "neuralwatt": {"global": "api.neuralwatt.com"},
          # Billing-only host for credit grants (credit_grants.py); no usage collector is discovered for it.
-         "openai": {"global": "api.openai.com"}}
+         "openai": {"global": "api.openai.com"},
+         # OpenCode Go plan meter (collect_opencode_go); not a discovered direct family.
+         "opencodego": {"global": "opencode.ai"}}
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_BODY = 131072
 
@@ -299,6 +302,54 @@ def parse_neuralwatt(payload, now, make_window):
             notes.append(f"{kwh_used:g} / {included:g} kWh this period")
     return windows, notes, [{"kind": "prepaid", "balance": remaining, "currencyCode": "USD",
                              "period": "Neuralwatt prepaid balance"}]
+
+
+OPENCODE_GO_AUTH = (".local", "share", "opencode", "auth.json")
+OPENCODE_GO_METERS = (("fiveHour", "five_hour", 300), ("week", "seven_day", 10080), ("month", "monthly", None))
+
+
+def opencode_go_key(home):
+    """The Go plan key the OpenCode CLI already holds. It reads the plan meter, never a model."""
+    try:
+        data = json.loads(Path(home, *OPENCODE_GO_AUTH).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        raise UsageError("credential_unavailable") from None
+    entry = data.get("opencode-go") if isinstance(data, dict) else None
+    key = entry.get("key") if isinstance(entry, dict) and entry.get("type") == "api" else None
+    key = key.strip() if isinstance(key, str) else ""
+    if not key or any(c.isspace() or not c.isprintable() for c in key):
+        raise UsageError("credential_unavailable")
+    return key
+
+
+def parse_opencode_go(payload, now, make_window):
+    access = payload.get("access")
+    meters = access.get("meters") if isinstance(access, dict) else None
+    if not isinstance(meters, dict):
+        raise UsageError("unsupported_response_shape")
+    windows = []
+    for key, name, minutes in OPENCODE_GO_METERS:
+        meter = meters.get(key)
+        if not isinstance(meter, dict):
+            continue
+        limit, used = numeric(meter.get("limitMicroCents")), numeric(meter.get("usedMicroCents"))
+        if limit is None or limit <= 0 or used is None or used < 0:
+            continue
+        if minutes is None:
+            start = iso_epoch(meter.get("startsAt") or access.get("startsAt"))
+            end = iso_epoch(meter.get("resetsAt"))
+            minutes = round((end - start) / 60) if start is not None and end is not None and end > start else None
+        windows.append(make_window(name, round(percent(100 * used / limit), 2), meter.get("resetsAt"),
+                                   now, now, minutes))
+    if not windows:
+        raise UsageError("unsupported_response_shape")
+    return windows, []
+
+
+def collect_opencode_go(home, timeout, now, make_window, transport=None):
+    key = opencode_go_key(home)
+    payload = (transport or https_json)(HOSTS["opencodego"]["global"], "/console/api/go/status", key, timeout)
+    return parse_opencode_go(payload, now, make_window)
 
 
 BALANCE_ENDPOINTS = {"deepseek": ("/user/balance", parse_deepseek),

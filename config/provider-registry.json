@@ -31,7 +31,7 @@
   "note": "Direct first-party authoritative layer. Complements config/model-registry.json (OpenRouter-derived). On conflict, this layer's official-page citations win. Cross-check `flags` rows before treating any price as billing-grade. See docs/registry/RECONCILIATION.md for cross-source agreement + discrepancies.",
   "counts": {
     "providers": 30,
-    "models": 136,
+    "models": 138,
     "multi_hosted": 9,
     "free_models": 37,
     "benchmarked_models": 14,
@@ -1699,6 +1699,78 @@
     },
     {
       "provider_id": "anthropic",
+      "model_id": "claude-opus-5-6",
+      "tier": "R/G",
+      "context_window": 1000000,
+      "vision": true,
+      "tool_calling": true,
+      "json_schema": "native",
+      "input_micros_per_mtok": 4000000,
+      "output_micros_per_mtok": 20000000,
+      "cached_input_micros_per_mtok": 200000,
+      "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+      "capabilities": {
+        "declared_by": "anthropic_models_api_docs",
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "text_input": true,
+        "text_output": true,
+        "image_input": true,
+        "video_input": false,
+        "audio_input": false,
+        "embeddings_output": false,
+        "rerank_output": false,
+        "tool_calling": true,
+        "json_schema": "native",
+        "streaming": true,
+        "max_tokens": true,
+        "reasoning": true,
+        "extended_thinking": false,
+        "adaptive_thinking": true,
+        "default_effort": "medium"
+      },
+      "determinism": {
+        "seed_supported": false,
+        "temperature_supported": false,
+        "top_p_supported": false,
+        "note": "Use adaptive thinking and effort instead of sampling parameters."
+      },
+      "limits": {
+        "context_window": 1000000,
+        "provider_context_window": 1000000,
+        "max_completion_tokens": 128000
+      },
+      "architecture": {
+        "source": "anthropic_models_api_docs",
+        "architecture_type": "proprietary Claude model"
+      },
+      "provenance": [
+        {
+          "kind": "model_docs",
+          "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+          "fetched_at": "2026-12-21T21:00:00.000Z",
+          "note": "Anthropic model, pricing, tool-use, vision and context documentation."
+        },
+        {
+          "kind": "pricing_docs",
+          "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "fetched_at": "2026-12-21T21:00:00.000Z",
+          "note": "Standard global rates per million tokens."
+        }
+      ],
+      "verification": {
+        "declared": true,
+        "probed": false,
+        "probes": {}
+      }
+    },
+    {
+      "provider_id": "anthropic",
       "model_id": "claude-opus-5-5",
       "tier": "R/G",
       "context_window": 1000000,
@@ -1896,6 +1968,78 @@
           "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
           "fetched_at": "2026-07-12T14:23:06.667Z",
           "note": "Claude Sonnet 4.6 context, output, tool, vision, and thinking capability."
+        }
+      ],
+      "verification": {
+        "declared": true,
+        "probed": false,
+        "probes": {}
+      }
+    },
+    {
+      "provider_id": "anthropic",
+      "model_id": "claude-sonnet-5-6",
+      "tier": "G",
+      "context_window": 1000000,
+      "vision": true,
+      "tool_calling": true,
+      "json_schema": "native",
+      "input_micros_per_mtok": 2000000,
+      "output_micros_per_mtok": 10000000,
+      "cached_input_micros_per_mtok": 100000,
+      "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+      "capabilities": {
+        "declared_by": "anthropic_models_api_docs",
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "output_modalities": [
+          "text"
+        ],
+        "text_input": true,
+        "text_output": true,
+        "image_input": true,
+        "video_input": false,
+        "audio_input": false,
+        "embeddings_output": false,
+        "rerank_output": false,
+        "tool_calling": true,
+        "json_schema": "native",
+        "streaming": true,
+        "max_tokens": true,
+        "reasoning": true,
+        "extended_thinking": false,
+        "adaptive_thinking": true,
+        "default_effort": "medium"
+      },
+      "determinism": {
+        "seed_supported": false,
+        "temperature_supported": false,
+        "top_p_supported": false,
+        "note": "Use adaptive thinking and effort instead of sampling parameters."
+      },
+      "limits": {
+        "context_window": 1000000,
+        "provider_context_window": 1000000,
+        "max_completion_tokens": 128000
+      },
+      "architecture": {
+        "source": "anthropic_models_api_docs",
+        "architecture_type": "proprietary Claude model"
+      },
+      "provenance": [
+        {
+          "kind": "model_docs",
+          "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview",
+          "fetched_at": "2026-12-21T21:00:00.000Z",
+          "note": "Anthropic model, pricing, tool-use, vision and context documentation."
+        },
+        {
+          "kind": "pricing_docs",
+          "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "fetched_at": "2026-12-21T21:00:00.000Z",
+          "note": "Standard global rates per million tokens."
         }
       ],
       "verification": {
@@ -12818,6 +12962,22 @@
         "provider_id": "anthropic",
         "input_micros_per_mtok": 8000000,
         "output_micros_per_mtok": 40000000,
+        "source": "direct"
+      }
+    ],
+    "claude-opus-5-6": [
+      {
+        "provider_id": "anthropic",
+        "input_micros_per_mtok": 4000000,
+        "output_micros_per_mtok": 20000000,
+        "source": "direct"
+      }
+    ],
+    "claude-sonnet-5-6": [
+      {
+        "provider_id": "anthropic",
+        "input_micros_per_mtok": 2000000,
+        "output_micros_per_mtok": 10000000,
         "source": "direct"
       }
     ],
