@@ -4451,21 +4451,27 @@ EOF
   esac
 }
 
-# z.ai background slot (2026-12-03). The z.ai coding plan caps how many requests may
-# run at the same time on one key; past that it answers HTTP 429 with error 1302
-# ("Rate limit reached for requests"), which is not the token quota (1308). Several
-# overlapping background runs fill it, and an interactive z.ai chat on the same key then
-# retries 429s until it gives up. So every background run on the z.ai key, whatever the
-# launcher (claude-zai -p, claude-zai-full -p, codex-zai exec, the -direct variants),
-# first takes ONE shared slot and holds it until it exits. Interactive runs (no -p for
-# Claude; no exec/review for Codex, e.g. a T3 app-server) never wait.
+# z.ai start rule (slot 2026-12-03, every start since 2026-12-23). The z.ai coding plan caps
+# how many requests may run at the same time on one key; past that it answers HTTP 429 with
+# error 1302 ("Rate limit reached for requests"), which is not the token quota (1308). So ONE
+# z.ai worker runs at a time, whatever starts it (claude-zai, claude-zai-full, codex-zai, the
+# -direct variants, or a T3 chat, which starts the same launchers), and a new one starts only
+# while the 5-hour window has room.
 #
-# Waiting queues with a plain message. The wait is bounded by SB_ZAI_BG_WAIT seconds
-# (default 3600) so a hung holder cannot block forever; a caller that set its own
-# timeout (`timeout N claude-zai -p`, subprocess timeout=N) ends the wait at N itself,
-# so the caller's own budget is the real bound. Past the wait: exit 75 (EX_TEMPFAIL).
-# The lock is taken with -e so it survives the exec into the client; it ends when
-# that process exits. SB_ZAI_BG_GATE=0 turns the slot off; SB_ZAI_BG_LOCK moves it.
+#   background run (claude -p; codex exec/review): stands in line for the slot, bounded by
+#     SB_ZAI_BG_WAIT seconds (default 3600), then exit 75 (EX_TEMPFAIL). The caller's own
+#     timeout is the real bound.
+#   any other run (T3, a terminal): refused at once with exit 75 while another worker runs.
+#   both: refused when the 5-hour window is SB_ZAI_MAX_USED_PCT (default 50) or more used. A
+#     resumed chat is work already begun, so only a fully used window refuses it. A usage
+#     reading that fails never blocks: the run goes on and says so.
+#
+# Runs that start no worker (version, help, mcp, T3's capability probe) skip all of it. A Codex
+# app-server serves many chats from one process and T3 starts one just to look, so it is not
+# judged here: its owner asks per chat with `sb zai-slot hold`.
+#
+# The lock is taken with -e so it survives the exec into the client; the system frees it when
+# that process ends, however it ends. SB_ZAI_BG_GATE=0 (also in sb.env) turns everything off.
 _zai_background_run() {
   local client="$1"; shift
   case "$client" in
@@ -4486,24 +4492,127 @@ _zai_background_run() {
   esac
 }
 
+# Prints background, worker, resume or none for one launch.
+_zai_start_kind() {
+  local client="$1" arg; shift
+  if _zai_background_run "$client" "$@"; then print background; return; fi
+  if [[ "$client" == claude ]]; then
+    if (( ${argv[(Ie)--no-session-persistence]} )); then print none; return; fi
+    case "${1:-}" in
+      -v|--version|-h|--help|mcp|auth|doctor|update|install|plugin|config|setup-token|agents) print none; return ;;
+    esac
+    for arg in "$@"; do
+      [[ "$arg" == (-r|--resume|--resume=*|-c|--continue) ]] && { print resume; return; }
+    done
+    print worker; return
+  fi
+  while (( $# )); do
+    case "$1" in
+      -V|--version|-h|--help) print none; return ;;
+      -c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--add-dir|--enable|--disable|--local-provider|--remote|--remote-auth-token-env)
+        (( $# >= 2 )) || break
+        shift 2 ;;
+      -*) shift ;;
+      app-server|login|logout|mcp|mcp-server|completion|features|debug|apply|help) print none; return ;;
+      resume|fork) print resume; return ;;
+      *) break ;;
+    esac
+  done
+  print worker
+}
+
+# "PERCENT|RESET_EPOCH" of the 5-hour window, or nothing when it cannot be read now.
+_zai_window() {
+  local json; local -a bound=()
+  _have timeout && bound=(timeout 15)
+  json="$("${bound[@]}" "${SB_ZAI_LIMITS_CMD:-$SB_CLI_PATH}" limits --json --provider zai --refresh 2>/dev/null </dev/null)" || return 0
+  print -r -- "$json" | jq -r '[.accounts[]?.windows[]? | select(.name == "tokens_300m" and .state == "fresh" and .used_percent != null)][0]
+    | select(. != null) | "\(.used_percent | floor)|\((.resets_at // "") | sub("\\.[0-9]+";"") | (try fromdateiso8601 catch 0))"' 2>/dev/null
+}
+
+_zai_clock() {
+  zmodload zsh/datetime 2>/dev/null
+  local here utc
+  strftime -s here '%Y-%m-%d %H:%M %Z' "$1"
+  utc="$(TZ=UTC zsh -fc 'zmodload zsh/datetime; strftime "%H:%MZ" $1' _ "$1")"
+  print -r -- "${here} (${utc})"
+}
+
+# "PID|outside" or "PID|inside" (this run was started by the holder); nothing when free.
+_zai_slot_holder() {
+  python3 -I - "$1" $$ 2>/dev/null <<'PY_ZAI_HOLDER'
+import fcntl, struct, subprocess, sys
+layout = "qqihh" if sys.platform == "darwin" else "hhqqi4x"
+order = (0, 0, 0, fcntl.F_WRLCK, 0) if sys.platform == "darwin" else (fcntl.F_WRLCK, 0, 0, 0, 0)
+with open(sys.argv[1], "r+") as handle:
+    got = struct.unpack(layout, fcntl.fcntl(handle, fcntl.F_GETLK, struct.pack(layout, *order)))
+kind, pid = (got[3], got[2]) if sys.platform == "darwin" else (got[0], got[4])
+if kind != fcntl.F_UNLCK and pid > 0:
+    parents = dict(map(int, line.split()) for line in subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True).splitlines())
+    at, seen = int(sys.argv[2]), 0
+    while at > 1 and at != pid and seen < 64:
+        at, seen = parents.get(at, 0), seen + 1
+    print(f"{pid}|{'inside' if at == pid else 'outside'}")
+PY_ZAI_HOLDER
+}
+
 _zai_background_slot() {
   local client="$1"; shift
   [[ "${SB_ZAI_BG_GATE:-1}" != 0 ]] || return 0
-  _zai_background_run "$client" "$@" || return 0
-  zmodload zsh/system 2>/dev/null || return 0
+  local kind="$(_zai_start_kind "$client" "$@")"
+  [[ "$kind" == none ]] && return 0
+  _zai_take_slot "$kind"
+}
+
+_zai_take_slot() {
+  local kind="$1" holder ceiling="${SB_ZAI_MAX_USED_PCT:-50}"
   local lock="${SB_ZAI_BG_LOCK:-${SB_STATE}/zai-background.lock}"
   local limit="${SB_ZAI_BG_WAIT:-3600}" started=$SECONDS
+  zmodload zsh/system 2>/dev/null || return 0
   if ! { : >>| "$lock" } 2>/dev/null; then
-    print -r -- "sb: cannot open ${lock}; this z.ai background run goes on without the shared slot." >&2
+    print -r -- "sb: cannot open ${lock}; this z.ai run goes on without the shared slot." >&2
+  elif ! zsystem flock -e -t 0 "$lock" 2>/dev/null; then
+    holder="$(_zai_slot_holder "$lock")"
+    if [[ "$kind" == background ]]; then
+      if [[ "$holder" == *"|inside" ]]; then
+        print -r -- "sb: this run belongs to the z.ai worker that holds the slot (process ${holder%%|*}); it goes on." >&2
+        return 0
+      fi
+      print -r -- "sb: another z.ai run holds the slot (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
+      if ! zsystem flock -e -t "$limit" -i 1 "$lock" 2>/dev/null; then
+        print -r -- "sb: waited ${limit}s for the z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
+        exit 75
+      fi
+      print -r -- "sb: got the z.ai background slot after $(( SECONDS - started ))s." >&2
+    elif ! zsystem flock -e -t 3 -i 1 "$lock" 2>/dev/null; then
+      print -r -- "z.ai start refused: another z.ai worker is running (process ${holder%%|*}) and the plan carries one at a time. Next good time: when that worker ends; try again in about 10 minutes, or use another model now." >&2
+      exit 75
+    fi
+  fi
+
+  local window used reset next
+  window="$(_zai_window)"
+  used="${window%%|*}" reset="${window##*|}"
+  if [[ ! "$used" == <-> ]]; then
+    print -r -- "sb: z.ai usage could not be read; this one worker starts anyway." >&2
     return 0
   fi
-  zsystem flock -e -t 0 "$lock" 2>/dev/null && return 0
-  print -r -- "sb: another background z.ai run holds the slot (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
-  if ! zsystem flock -e -t "$limit" -i 1 "$lock" 2>/dev/null; then
-    print -r -- "sb: waited ${limit}s for the z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
-    exit 75
-  fi
-  print -r -- "sb: got the z.ai background slot after $(( SECONDS - started ))s." >&2
+  [[ "$kind" == resume ]] && ceiling=100
+  (( used < ceiling )) && return 0
+  [[ "$reset" == <1-> ]] && next="$(_zai_clock "$reset"), when the window resets" || next="after the 5-hour window resets (see: sb limits --provider zai)"
+  print -r -- "z.ai start refused: the 5-hour window is ${used}% used and a start needs it under ${ceiling}%. Next good time: ${next}. Use another model until then." >&2
+  exit 75
+}
+
+# `sb zai-slot hold [--resume]`: for a server that carries many chats. Prints "ok" and holds the
+# slot until its input closes; or prints the refusal and exits 75.
+sb_zai_slot() {
+  local kind=worker
+  [[ "${1:-}" == hold ]] || { print -u2 "usage: sb zai-slot hold [--resume]"; return 2; }
+  [[ "${2:-}" == --resume ]] && kind=resume
+  [[ "${SB_ZAI_BG_GATE:-1}" == 0 ]] || _zai_take_slot "$kind"
+  print ok
+  cat >/dev/null
 }
 
 _run_codex_lane() {
@@ -4929,6 +5038,14 @@ skill_dirs=("${(@f)$(_claude_provider_add_skill_dirs "$chome")}")
     if (( ${#skill_dirs[@]} )); then
       provider_args+=(--add-dir "${skill_dirs[@]}")
     fi
+  fi
+
+  # The long z.ai model lets one chat grow about five times larger before it is compacted, which
+  # empties the 5-hour window. Without a model named by the caller, start the short one.
+  if [[ "$label" == zai-* && -z "${SB_INVOKE_MODEL:-}" && "${SB_ZAI_BG_GATE:-1}" != 0 ]] \
+    && (( ! ${pass_args[(I)--model(|=*)]} )); then
+    local lane_model="$(jq -r '.model // ""' "$settings_file" 2>/dev/null)"
+    [[ "$lane_model" == *"[1m]" ]] && provider_args+=(--model "${lane_model%\[1m\]}")
   fi
 
   exec command "$NATIVE_CLAUDE" "${provider_args[@]}" "${pass_args[@]}"
@@ -7445,6 +7562,7 @@ PY_MENUBAR_STATUS
 
   connect)        sb_connect "$@" ;;
   run)            sb_run "$@" ;;
+  zai-slot)       sb_zai_slot "$@" ;;
   codex-zai)             _run_codex_lane zai "$@" ;;
   codex-zai-direct)      _run_codex_lane_direct zai "$@" ;;
   claude-zai)            _run_claude_lane zai "$@" ;;
