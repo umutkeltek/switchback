@@ -4561,11 +4561,47 @@ if kind != fcntl.F_UNLCK and pid > 0:
 PY_ZAI_HOLDER
 }
 
+# Refuse one start. A program that talks to Claude over stream-json (T3 does) shows only the
+# protocol, never stderr, so it gets the reason as the failed result of its first message.
+_zai_refuse() {
+  print -r -- "$1" >&2
+  (( ${SB_ZAI_STREAM_CALLER:-0} )) && timeout 15 python3 -I -c '
+import json, sys, uuid
+text, session = "API Error: " + sys.argv[1], sys.argv[2] or str(uuid.uuid4())
+def say(**frame):
+    print(json.dumps(frame), flush=True)
+for line in iter(sys.stdin.readline, ""):
+    try:
+        frame = json.loads(line)
+    except ValueError:
+        continue
+    if frame.get("type") == "control_request":
+        first = frame.get("request", {}).get("subtype") == "initialize"
+        body = {"commands": [], "agents": [], "models": [], "account": {}, "output_style": "default",
+                "available_output_styles": ["default"]} if first else {}
+        say(type="control_response", response={"subtype": "success", "request_id": frame.get("request_id"), "response": body})
+    elif frame.get("type") == "user":
+        extra = {"user_message_uuid": frame["uuid"]} if frame.get("uuid") else {}
+        say(type="result", subtype="success", is_error=True, terminal_reason="api_error", result=text, num_turns=1,
+            duration_ms=0, duration_api_ms=0, total_cost_usd=0, stop_reason=None, session_id=session,
+            uuid=str(uuid.uuid4()), usage={"input_tokens": 0, "output_tokens": 0}, modelUsage={}, permission_denials=[], **extra)
+        break
+' "$1" "${SB_ZAI_STREAM_SESSION:-}"
+  exit 75
+}
+
 _zai_background_slot() {
   local client="$1"; shift
   [[ "${SB_ZAI_BG_GATE:-1}" != 0 ]] || return 0
   local kind="$(_zai_start_kind "$client" "$@")"
   [[ "$kind" == none ]] && return 0
+  local SB_ZAI_STREAM_CALLER=0 SB_ZAI_STREAM_SESSION="" at
+  if [[ "$client" == claude && " $* " == *" --input-format"[\ =]"stream-json "* ]]; then
+    SB_ZAI_STREAM_CALLER=1
+    for at in ${argv[(I)--session-id]} ${argv[(I)--resume]}; do
+      (( at )) && SB_ZAI_STREAM_SESSION="${argv[at+1]:-}"
+    done
+  fi
   _zai_take_slot "$kind"
 }
 
@@ -4590,8 +4626,7 @@ _zai_take_slot() {
       fi
       print -r -- "sb: got the z.ai background slot after $(( SECONDS - started ))s." >&2
     elif ! zsystem flock -e -t 3 -i 1 "$lock" 2>/dev/null; then
-      print -r -- "z.ai start refused: another z.ai worker is running (process ${holder%%|*}) and the plan carries one at a time. Next good time: when that worker ends; try again in about 10 minutes, or use another model now." >&2
-      exit 75
+      _zai_refuse "z.ai start refused: another z.ai worker is running (process ${holder%%|*}) and the plan carries one at a time. Next good time: when that worker ends; try again in about 10 minutes, or use another model now."
     fi
   fi
 
@@ -4605,8 +4640,7 @@ _zai_take_slot() {
   [[ "$kind" == resume ]] && ceiling=100
   (( used < ceiling )) && return 0
   [[ "$reset" == <1-> ]] && next="$(_zai_clock "$reset"), when the window resets" || next="after the 5-hour window resets (see: sb limits --provider zai)"
-  print -r -- "z.ai start refused: the 5-hour window is ${used}% used and a start needs it under ${ceiling}%. Next good time: ${next}. Use another model until then." >&2
-  exit 75
+  _zai_refuse "z.ai start refused: the 5-hour window is ${used}% used and a start needs it under ${ceiling}%. Next good time: ${next}. Use another model until then."
 }
 
 # `sb zai-slot hold [--resume]`: for a server that carries many chats. Prints "ok" and holds the
