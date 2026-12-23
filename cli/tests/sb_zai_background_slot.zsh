@@ -1,5 +1,5 @@
 #!/bin/zsh
-# The z.ai start rule: one worker on the z.ai key at a time, and none once the 5-hour window is
+# The z.ai start rule: SB_ZAI_SLOTS workers (default 2) on the z.ai key at a time, and none once the 5-hour window is
 # half used. Background runs (claude -p, codex exec) queue; every other start is refused at once.
 set -uo pipefail
 
@@ -20,6 +20,7 @@ export SB_AUTHREG="${SWITCHBACK_RUNTIME_ROOT}/config/codex-auth"
 export SB_LAUNCH_PROFILES="${SWITCHBACK_RUNTIME_ROOT}/config/launch-profiles.json"
 export SB_SOURCE_ONLY=1
 unset SB_ZAI_BG_GATE SB_ZAI_BG_WAIT SB_ZAI_BG_LOCK SB_ZAI_MAX_USED_PCT SB_INVOKE_MODEL
+export SB_ZAI_SLOTS=1   # cases 1 to 10; case 11 tests the default of two
 export SB_ZAI_LIMITS_CMD="${TEST_ROOT}/meter" FAKE_USED=10
 mkdir -p "$SB_STATE" "$SB_LANES"
 print -r -- '{}' > "${SWITCHBACK_RUNTIME_ROOT}/manifest.json"
@@ -31,6 +32,7 @@ cat > "$SB_ZAI_LIMITS_CMD" <<'METER'
 print -r -- '{"accounts":[{"windows":[{"name":"tokens_300m","state":"fresh","used_percent":'$FAKE_USED',"resets_at":"2026-12-23T05:23:22.000Z"}]}]}'
 METER
 chmod +x "$SB_ZAI_LIMITS_CMD"
+zmodload zsh/datetime
 source "$SB"
 
 failures=0
@@ -98,10 +100,10 @@ T3_START=(claude --output-format stream-json --verbose --input-format stream-jso
 holder_start 20
 t0=$SECONDS
 out="$(start "${T3_START[@]}")"; rc=$?
-[[ $rc == 75 && "$out" == *"another z.ai worker is running (process "<->")"*"Next good time"* && "$out" != *ran && $(( SECONDS - t0 )) -le 8 ]] \
+[[ $rc == 75 && "$out" == *"slots are taken (running: process "<->")"*"Next good time"* && "$out" != *ran && $(( SECONDS - t0 )) -le 8 ]] \
   && ok "second worker is refused at once" || fail "second worker: rc=$rc out=$out"
 out="$(start "${T3_START[@]}" --resume abc)"; rc=$?
-[[ $rc == 75 && "$out" == *"another z.ai worker"* ]] && ok "a resumed chat is refused too while another runs" || fail "resume while held: rc=$rc out=$out"
+[[ $rc == 75 && "$out" == *"slots are taken"* ]] && ok "a resumed chat is refused too while another runs" || fail "resume while held: rc=$rc out=$out"
 for free in "claude --version" "claude --workflows --mcp-all --skills --version" "claude --mcp-servers a,b mcp list" "claude --no-session-persistence --input-format stream-json" "codex app-server"; do
   [[ "$(start ${=free})" == ran ]] && ok "starts no worker, never refused: $free" || fail "should pass: $free"
 done
@@ -116,7 +118,7 @@ out="$(start "${T3_START[@]}")"; rc=$?
 # 6. A queued run gets the slot when the holder exits, and says so.
 holder_start 3
 out="$( SB_ZAI_BG_WAIT=30 zsh -c "source '$SB'; _zai_background_slot claude -p x; print ran" 2>&1 )"; rc=$?
-[[ $rc == 0 && "$out" == *"waiting in line"* && "$out" == *"got the z.ai background slot after"* && "$out" == *ran ]] \
+[[ $rc == 0 && "$out" == *"waiting in line"* && "$out" == *"got a z.ai background slot after"* && "$out" == *ran ]] \
   && ok "queued run waits in line, then runs" || fail "queued: rc=$rc out=$out"
 wait "$HOLDER" 2>/dev/null
 
@@ -169,6 +171,51 @@ done
 out="$(launch zai-lane --model 'glm-5.4[1m]' -p x)"
 [[ "$out" == *'glm-5.4[1m]'* && "$out" != *$'--model\nglm-5.4\n'* ]] && ok "the long model stays when named" || fail "long model: $out"
 [[ "$(launch other-lane -p x)" != *--model* ]] && ok "another lane keeps its model" || fail "other lane got a model"
+
+# 11. Two slots by default. The first lock file is the one an older sb waits on.
+unset SB_ZAI_SLOTS
+worker() { zsh -c "source '$SB'; _zai_background_slot claude -p x && exec sleep \$1" w "$1" >/dev/null 2>&1 & }
+taken() { local n=0 f; for f in "$LOCK" "$LOCK".*(N); do [[ -n "$(_zai_slot_holder "$f")" ]] && (( n++ )); done; print $n; }
+until_taken() { local i; for i in {1..100}; do [[ "$(taken)" == "$1" ]] && return 0; sleep 0.1; done; return 1; }
+worker 60; W1=$!; until_taken 1; worker 60; W2=$!
+until_taken 2 && ok "two workers run at once" || fail "two workers: $(taken) slots taken"
+out="$(start "${T3_START[@]}")"; rc=$?
+[[ $rc == 75 && "$out" == *"all 2 z.ai slots are taken (running: process "<->", "<->")"* && "$out" != *ran ]] \
+  && ok "a third worker is refused and names both" || fail "third worker: rc=$rc out=$out"
+out="$( SB_ZAI_BG_WAIT=1 start claude -p x )"; rc=$?
+[[ $rc == 75 && "$out" == *"giving up (exit 75)"* ]] && ok "a third background run waits" || fail "third background: rc=$rc out=$out"
+out="$( SB_ZAI_BG_WAIT=0 start codex exec x )"; rc=$?
+[[ $rc == 75 ]] && ok "codex shares the same two slots" || fail "third codex: rc=$rc out=$out"
+[[ "$( SB_ZAI_SLOTS=3 start claude )" == ran ]] && ok "SB_ZAI_SLOTS=3 opens a third" || fail "three slots"
+out="$( SB_ZAI_SLOTS=none SB_ZAI_BG_WAIT=0 start claude -p x )"; rc=$?
+[[ $rc == 75 && "$out" == *"using 2"* ]] && ok "a bad SB_ZAI_SLOTS means 2" || fail "bad setting: rc=$rc out=$out"
+for dead in $W1 $W2; do
+  kill -9 $dead; wait $dead 2>/dev/null
+  [[ "$(taken)" == 1 && "$(start claude)" == ran ]] && ok "a killed worker frees its own slot" || fail "after kill: $(taken) taken"
+  [[ $dead == $W1 ]] && { worker 60; W3=$!; until_taken 2; }
+done
+kill -9 $W3; wait $W3 2>/dev/null
+
+# An older sb waits only for the first file. It and new starts together stay at two.
+zsh -c "zmodload zsh/system; zsystem flock -e '$LOCK'; exec sleep 60" & OLD=$!; until_taken 1
+worker 60; W1=$!; until_taken 2
+[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"giving up"* ]] && ok "an older worker counts as one of the two" || fail "old and new together passed two"
+zsh -c "zmodload zsh/system; zsystem flock -e -t 40 -i 0.2 '$LOCK' && exec sleep 60" & WAITER=$!
+kill -9 $OLD; wait $OLD 2>/dev/null; until_taken 2
+[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"giving up"* ]] && ok "an older waiter that moves up counts too" || fail "older waiter was not counted"
+kill -9 $W1 $WAITER; wait $W1 $WAITER 2>/dev/null
+
+# Many starts at the same instant: exactly two get in, every round.
+for round in 1 2 3; do
+  go=$(( EPOCHSECONDS + 3 )); rm -f "${TEST_ROOT}"/won.*(N)
+  for i in {1..12}; do
+    zsh -c "source '$SB'; zmodload zsh/datetime; while (( EPOCHREALTIME < $go )); do :; done
+      SB_ZAI_BG_WAIT=0 _zai_background_slot claude -p x && { : > '${TEST_ROOT}/won.$i'; exec sleep 25 }" >/dev/null 2>&1 &
+  done
+  sleep 12; won=("${TEST_ROOT}"/won.*(N))
+  [[ ${#won} == 2 && "$(taken)" == 2 ]] && ok "12 starts at once: two get in (round $round)" || fail "race round $round: ${#won} got in"
+  kill -9 ${(f)"$(for f in "$LOCK" "$LOCK".2; do h="$(_zai_slot_holder "$f")"; print -r -- "${h%%|*}"; done)"} 2>/dev/null; wait
+done
 
 (( failures == 0 )) || { print -ru2 -- "${failures} failure(s)"; exit 1; }
 print "ok - z.ai background slot"

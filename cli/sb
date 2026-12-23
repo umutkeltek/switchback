@@ -4453,15 +4453,16 @@ EOF
 
 # z.ai start rule (slot 2026-12-03, every start since 2026-12-23). The z.ai coding plan caps
 # how many requests may run at the same time on one key; past that it answers HTTP 429 with
-# error 1302 ("Rate limit reached for requests"), which is not the token quota (1308). So ONE
-# z.ai worker runs at a time, whatever starts it (claude-zai, claude-zai-full, codex-zai, the
-# -direct variants, or a T3 chat, which starts the same launchers), and a new one starts only
-# while the 5-hour window has room.
+# error 1302 ("Rate limit reached for requests"), which is not the token quota (1308). The Lite
+# plan passed 4 requests at once and refused the 5th (measured 2026-12-03). So SB_ZAI_SLOTS
+# workers (default 2) run at a time, whatever starts them (claude-zai, claude-zai-full,
+# codex-zai, the -direct variants, or a T3 chat, which starts the same launchers), and a new
+# one starts only while the 5-hour window has room.
 #
 #   background run (claude -p; codex exec/review): stands in line for the slot, bounded by
 #     SB_ZAI_BG_WAIT seconds (default 3600), then exit 75 (EX_TEMPFAIL). The caller's own
 #     timeout is the real bound.
-#   any other run (T3, a terminal): refused at once with exit 75 while another worker runs.
+#   any other run (T3, a terminal): refused at once with exit 75 while every slot is taken.
 #   both: refused when the 5-hour window is SB_ZAI_MAX_USED_PCT (default 50) or more used. A
 #     resumed chat is work already begun, so only a fully used window refuses it. A usage
 #     reading that fails never blocks: the run goes on and says so.
@@ -4470,8 +4471,10 @@ EOF
 # app-server serves many chats from one process and T3 starts one just to look, so it is not
 # judged here: its owner asks per chat with `sb zai-slot hold`.
 #
-# The lock is taken with -e so it survives the exec into the client; the system frees it when
-# that process ends, however it ends. SB_ZAI_BG_GATE=0 (also in sb.env) turns everything off.
+# Each slot is one lock file: zai-background.lock, then .2, .3 and so on. The first keeps the
+# name from when there was one slot, so a run that waits with an older sb still counts. A lock
+# is taken with -e so it survives the exec into the client; the system frees it when that
+# process ends, however it ends. SB_ZAI_BG_GATE=0 (also in sb.env) turns everything off.
 _zai_background_run() {
   local client="$1"; shift
   case "$client" in
@@ -4605,28 +4608,53 @@ _zai_background_slot() {
   _zai_take_slot "$kind"
 }
 
+# Take any free slot of the given lock files. The system gives one file to one process only, so
+# two starts at the same moment never share the last slot.
+_zai_try_slots() {
+  local lock
+  for lock in "$@"; do
+    zsystem flock -e -t 0 "$lock" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+_zai_wait_slots() {
+  local limit="$1" started=$SECONDS; shift
+  until _zai_try_slots "$@"; do
+    (( SECONDS - started < limit )) || return 1
+    sleep 1
+  done
+}
+
 _zai_take_slot() {
-  local kind="$1" holder ceiling="${SB_ZAI_MAX_USED_PCT:-50}"
+  local kind="$1" holder n slots="${SB_ZAI_SLOTS:-2}" ceiling="${SB_ZAI_MAX_USED_PCT:-50}"
   local lock="${SB_ZAI_BG_LOCK:-${SB_STATE}/zai-background.lock}"
   local limit="${SB_ZAI_BG_WAIT:-3600}" started=$SECONDS
+  local -a locks=() holders=()
+  [[ "$slots" == <1-9> ]] || { print -r -- "sb: SB_ZAI_SLOTS must be 1 to 9, not '${slots}'; using 2." >&2; slots=2; }
+  for (( n = slots; n > 1; n-- )); do locks+=("${lock}.${n}"); done
+  locks+=("$lock")
   zmodload zsh/system 2>/dev/null || return 0
-  if ! { : >>| "$lock" } 2>/dev/null; then
+  if ! ( for n in "${locks[@]}"; do : >>| "$n"; done ) 2>/dev/null; then
     print -r -- "sb: cannot open ${lock}; this z.ai run goes on without the shared slot." >&2
-  elif ! zsystem flock -e -t 0 "$lock" 2>/dev/null; then
-    holder="$(_zai_slot_holder "$lock")"
-    if [[ "$kind" == background ]]; then
-      if [[ "$holder" == *"|inside" ]]; then
-        print -r -- "sb: this run belongs to the z.ai worker that holds the slot (process ${holder%%|*}); it goes on." >&2
+  elif ! _zai_try_slots "${locks[@]}"; then
+    for n in "${locks[@]}"; do
+      holder="$(_zai_slot_holder "$n")"
+      if [[ "$kind" == background && "$holder" == *"|inside" ]]; then
+        print -r -- "sb: this run belongs to the z.ai worker that holds a slot (process ${holder%%|*}); it goes on." >&2
         return 0
       fi
-      print -r -- "sb: another z.ai run holds the slot (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
-      if ! zsystem flock -e -t "$limit" -i 1 "$lock" 2>/dev/null; then
-        print -r -- "sb: waited ${limit}s for the z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
+      [[ -n "$holder" ]] && holders+=("${holder%%|*}")
+    done
+    if [[ "$kind" == background ]]; then
+      print -r -- "sb: all ${slots} z.ai slots are taken (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
+      if ! _zai_wait_slots "$limit" "${locks[@]}"; then
+        print -r -- "sb: waited ${limit}s for a z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
         exit 75
       fi
-      print -r -- "sb: got the z.ai background slot after $(( SECONDS - started ))s." >&2
-    elif ! zsystem flock -e -t 3 -i 1 "$lock" 2>/dev/null; then
-      _zai_refuse "z.ai start refused: another z.ai worker is running (process ${holder%%|*}) and the plan carries one at a time. Next good time: when that worker ends; try again in about 10 minutes, or use another model now."
+      print -r -- "sb: got a z.ai background slot after $(( SECONDS - started ))s." >&2
+    elif ! _zai_wait_slots 3 "${locks[@]}"; then
+      _zai_refuse "z.ai start refused: all ${slots} z.ai slots are taken (running: process ${(j:, :)holders}). Next good time: when one of them ends; try again in about 10 minutes, or use another model now."
     fi
   fi
 
