@@ -66,7 +66,7 @@ expect bare "interactive start" --model glm "Act as the review sub-agent for thi
 GEN="$CHOME/review-settings.generated.json"
 [[ "$(launch -p "Review only.")" == *$'--settings\n'"$GEN"$'\n'* ]] && print -r -- "ok - a review run gets the generated settings" \
   || { print -ru2 -- "FAIL: settings file of a review run"; (( failures++ )); }
-[[ "$(jq -r '[.model, .hooks.PreToolUse[].hooks[].command] | join(" ")' "$GEN")" == "keep-me guard" && "$(stat -f %Lp "$GEN" 2>/dev/null || stat -c %a "$GEN")" == 600 ]] \
+[[ "$(jq -r '[.model, .hooks.PreToolUse[].hooks[].command] | join(" ")' "$GEN")" == "keep-me guard" && "$(stat -c %a "$GEN" 2>/dev/null || stat -f %Lp "$GEN")" == 600 ]] \
   && print -r -- "ok - they keep the lane's settings and hold only the review hooks" || { print -ru2 -- "FAIL: generated settings"; (( failures++ )); }
 [[ "$(launch -p "Build it")" == *$'--settings\n'"$CHOME/settings.json"$'\n'* && "$(<"$CHOME/settings.json")" == *slow-lane-hook* ]] \
   && print -r -- "ok - a builder keeps the lane's own settings file" || { print -ru2 -- "FAIL: builder settings"; (( failures++ )); }

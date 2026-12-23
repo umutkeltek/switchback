@@ -33,6 +33,8 @@ use time::{Month, OffsetDateTime};
 
 mod backup;
 mod custody;
+#[cfg(test)]
+mod drain_tests;
 mod pressure;
 mod reclaim;
 mod selected_recovery;
@@ -1839,15 +1841,25 @@ impl BodyLogger {
             }
             copy_file_verified(&src, &dest, Some(&manifest.segment_sha256))?;
             copy_file_verified(&src_manifest, &dest_manifest, None)?;
+            if let Some(parent) = dest.parent() {
+                sync_directory(parent)?;
+            }
 
             let src_str = src.to_string_lossy().into_owned();
             let dest_str = dest.to_string_lossy().into_owned();
-            // Every statement here is an index lookup: this transaction holds the
-            // write lock the live capture writer needs.
+            // The rows move first, in pieces short enough for the live writer. The
+            // source stays until the end, so a stop between pieces loses nothing and
+            // the next drain moves the rest.
+            let mut hashes = blob_hashes_of_segment_events(conn, &src_str)?;
+            hashes.extend(spool_blobs.get(&src_str).into_iter().flatten().cloned());
+            let paths = (dest_str.as_str(), src_str.as_str());
+            drain_rows_in_pieces(conn, &mut turns, DRAIN_BLOB_BY_HASH_SQL, paths, &hashes)?;
+            let events = event_rows_of_segment(conn, &src_str)?;
+            drain_rows_in_pieces(conn, &mut turns, DRAIN_EVENT_BY_ROW_SQL, paths, &events)?;
+            require_drained_copy(&src, &dest)?;
+            // Closing transaction: takes any row that arrived meanwhile, and flips
+            // the segment itself. Every statement is an index lookup.
             let transaction = begin_write_transaction(conn)?;
-            for hash in spool_blobs.get(&src_str).into_iter().flatten() {
-                transaction.execute(DRAIN_BLOB_BY_HASH_SQL, params![dest_str, src_str, hash])?;
-            }
             transaction.execute(DRAIN_BLOBS_OF_EVENTS_SQL, params![dest_str, src_str])?;
             transaction.execute(DRAIN_EVENTS_SQL, params![dest_str, src_str])?;
             transaction.execute(
@@ -1865,6 +1877,7 @@ impl BodyLogger {
             // Publish custody coordinates before the source disappears. A crash
             // after the index commit is recoverable from its exact sealed projection.
             self.relocate_backed_spool_segment(&src, &dest, &manifest.segment_sha256)?;
+            require_drained_copy(&src, &dest)?;
             fs::remove_file(&src)?;
             fs::remove_file(&src_manifest)?;
             report.spool_segments_drained += 1;
@@ -2381,7 +2394,9 @@ impl BodyLogger {
                     }
                     .to_string();
                     if rebuild_index {
-                        insert_record_on(&conn, &record)?;
+                        // A drain that stopped before removing its source leaves the
+                        // same segment on the spool and in the archive.
+                        insert_recovered_record_on(&conn, &record)?;
                     } else if let Err(err) = insert_recovered_record_on(&conn, &record) {
                         // One irreconcilable HISTORICAL frame must never cost us
                         // LIVE capture. Propagating here aborts BodyLogger
@@ -3111,6 +3126,32 @@ fn copy_file_verified(src: &Path, dest: &Path, expected_sha256: Option<&str>) ->
     Ok(())
 }
 
+/// The archive copy of a drained segment is reachable and complete in size. Its
+/// bytes were hashed when it was written; this catches an archive drive that went
+/// away since, before the source on the spool is given up.
+fn require_drained_copy(src: &Path, dest: &Path) -> Result<()> {
+    for (source, copy) in [
+        (src.to_path_buf(), dest.to_path_buf()),
+        (segment_manifest_path(src), segment_manifest_path(dest)),
+    ] {
+        let expected = fs::metadata(&source)?.len();
+        let found = fs::metadata(&copy);
+        if !matches!(&found, Ok(copy) if copy.is_file() && copy.len() == expected) {
+            let found = match found {
+                Ok(copy) => format!("{} bytes", copy.len()),
+                Err(error) => error.to_string(),
+            };
+            return Err(BodyLogError::new(format!(
+                "spool drain stopped, the source is kept at {}: its archive copy {} should \
+                 have {expected} bytes, found: {found}",
+                src.display(),
+                copy.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn append_line_0600(path: &Path, line: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_directory(parent)?;
@@ -3725,10 +3766,61 @@ const DRAIN_BLOBS_OF_EVENTS_SQL: &str = "UPDATE body_blobs
 const DRAIN_EVENTS_SQL: &str = "UPDATE body_events
      SET storage = 'archive_segment', archive_path = ?1
      WHERE archive_path = ?2 AND +storage = 'spool_segment'";
-const DRAIN_SEGMENT_SQL: &str = "UPDATE body_segments
+/// Drain: move one event row, keyed by rowid and checked against its old path.
+const DRAIN_EVENT_BY_ROW_SQL: &str = "UPDATE body_events
+     SET storage = 'archive_segment', archive_path = ?1
+     WHERE rowid = ?3 AND archive_path = ?2 AND +storage = 'spool_segment'";
+/// Drain: list the segment at its new path. REPLACE, because a drain stopped after
+/// this step and a recovery before the next one list the same segment at both.
+const DRAIN_SEGMENT_SQL: &str = "UPDATE OR REPLACE body_segments
      SET segment_path = ?1, storage = 'archive_segment',
          segment_bytes = ?2, record_count = ?3, sealed = 1
      WHERE segment_path = ?4";
+
+/// Runs one keyed drain statement per row, in write transactions of about
+/// [`MAINTENANCE_WRITE_BURST`] each, with a turn for the live writer in between.
+///
+/// The limit is time, not rows. Live 2026-12-22 one row cost about 5 ms on a busy
+/// disk, and one transaction for a 5,903-record segment kept the live writer out
+/// for about 30 s, past its 10 s limit.
+fn drain_rows_in_pieces<K: rusqlite::ToSql>(
+    conn: &mut Connection,
+    turns: &mut LiveWriterTurns,
+    sql: &str,
+    (dest, src): (&str, &str),
+    keys: &[K],
+) -> Result<()> {
+    let mut keys = keys.iter().peekable();
+    while keys.peek().is_some() {
+        let transaction = begin_write_transaction(conn)?;
+        let started = std::time::Instant::now();
+        {
+            let mut statement = transaction.prepare_cached(sql)?;
+            for key in keys.by_ref() {
+                statement.execute(params![dest, src, key])?;
+                if started.elapsed() >= MAINTENANCE_WRITE_BURST {
+                    break;
+                }
+            }
+        }
+        transaction.commit()?;
+        turns.after_write();
+    }
+    Ok(())
+}
+
+fn blob_hashes_of_segment_events(conn: &Connection, segment: &str) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT DISTINCT body_sha256 FROM body_events WHERE archive_path = ?1")?;
+    let rows = statement.query_map([segment], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn event_rows_of_segment(conn: &Connection, segment: &str) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare("SELECT rowid FROM body_events WHERE archive_path = ?1")?;
+    let rows = statement.query_map([segment], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 /// Spool blob rows by segment path, read once per drain outside any write
 /// transaction (a read does not block the live writer).
@@ -4072,6 +4164,7 @@ mod tests {
             DRAIN_BLOB_BY_HASH_SQL,
             DRAIN_BLOBS_OF_EVENTS_SQL,
             DRAIN_EVENTS_SQL,
+            DRAIN_EVENT_BY_ROW_SQL,
             DRAIN_SEGMENT_SQL,
         ] {
             let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

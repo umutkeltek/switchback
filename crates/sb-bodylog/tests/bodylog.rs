@@ -5681,6 +5681,127 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
     }
 }
 
+/// Adds `rows` more events, each with its own blob, to the segment at `path`.
+fn add_index_rows(index: &Path, path: &str, rows: u64) {
+    let mut conn = rusqlite::Connection::open(index).unwrap();
+    let transaction = conn.transaction().unwrap();
+    transaction
+        .execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT ?2)
+             INSERT INTO body_blobs
+             SELECT printf('%064x', x * 7919), 100, 50, 'spool_segment', ?1, 1, 0 FROM n",
+            rusqlite::params![path, rows as i64],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT ?2)
+             INSERT INTO body_events
+             SELECT 'big-' || x, 'big-' || x, 0, 'client_inbound', 'http', NULL, NULL,
+                    200, NULL, printf('%064x', x * 7919), 100, 50, ?1, 'spool_segment', 1,
+                    'raw_local', 0, '{}'
+             FROM n",
+            rusqlite::params![path, rows as i64],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+}
+
+fn rows_at(index: &Path, table: &str, path: &str) -> i64 {
+    rusqlite::Connection::open(index)
+        .unwrap()
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE archive_path = ?1"),
+            [path],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn draining_one_segment_with_many_records_leaves_the_live_writer_a_turn() {
+    // Live 2026-12-22 11:15Z: a slow disk made each index row cost about 5 ms, and
+    // the drain moved all rows of a segment in one transaction. One segment of 5,903
+    // records held the write lock for about 30 s; the live writer passed its 10 s
+    // limit six times and the store dropped 15 bodies. The row count here makes the
+    // same transaction long on a fast disk.
+    const ROWS: u64 = 150_000;
+    let (_root, logger, source, _archive, _catalog) = backed_spool_fixture("drain-many-records");
+    let index = PathBuf::from(logger.status().unwrap().index_path);
+    let source = source.to_string_lossy().into_owned();
+    add_index_rows(&index, &source, ROWS);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = std::sync::Arc::clone(&stop);
+        let index = index.clone();
+        std::thread::spawn(move || {
+            let mut longest = Duration::ZERO;
+            let mut most_attempts = 0u64;
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let (waited, attempts, _) = live_like_write(&index, n);
+                longest = longest.max(waited);
+                most_attempts = most_attempts.max(attempts);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (n, longest, most_attempts)
+        })
+    };
+    let started = Instant::now();
+    let run = logger.gc(drain_only()).unwrap();
+    let drain_time = started.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let (writes, longest, most_attempts) = writer.join().unwrap();
+    eprintln!(
+        "one segment of {ROWS} records drained in {drain_time:?}; live-like writer: \
+         {writes} writes, longest wait {longest:?}, most attempts {most_attempts}"
+    );
+    assert_eq!(run.spool_segments_drained, 1);
+    assert_eq!(rows_at(&index, "body_events", &source), 0);
+    assert_eq!(rows_at(&index, "body_blobs", &source), 0);
+    assert!(
+        most_attempts <= 2,
+        "the live writer needed {most_attempts} attempts ({longest:?}) during one segment"
+    );
+}
+
+#[test]
+fn a_drain_stopped_inside_a_segment_keeps_every_body_readable_and_finishes_later() {
+    let (_root, logger, source, _archive, _catalog) = backed_spool_fixture("drain-stopped-midway");
+    let index = PathBuf::from(logger.status().unwrap().index_path);
+    let path = source.to_string_lossy().into_owned();
+    let conn = rusqlite::Connection::open(&index).unwrap();
+    let stored_body = || {
+        let events = logger.events_for_request("drain-stopped-midway").unwrap();
+        logger.read_record_body(&events[0]).unwrap()
+    };
+    assert_eq!(stored_body(), b"backed spool body");
+    conn.execute_batch(
+        "CREATE TRIGGER stop_drain BEFORE UPDATE OF archive_path ON body_events
+         BEGIN SELECT RAISE(ABORT, 'stopped here'); END;",
+    )
+    .unwrap();
+    let error = logger.gc(drain_only()).unwrap_err().to_string();
+    assert!(error.contains("stopped here"), "{error}");
+    assert_eq!(rows_at(&index, "body_blobs", &path), 0, "first piece moved");
+    assert_eq!(rows_at(&index, "body_events", &path), 1, "second did not");
+    assert!(
+        source.exists(),
+        "the source stays until every row has moved"
+    );
+    assert_eq!(stored_body(), b"backed spool body");
+
+    conn.execute_batch("DROP TRIGGER stop_drain;").unwrap();
+    let run = logger.gc(drain_only()).unwrap();
+    assert_eq!(run.spool_segments_drained, 1);
+    assert_eq!(rows_at(&index, "body_events", &path), 0);
+    assert!(!source.exists());
+    assert_eq!(stored_body(), b"backed spool body");
+    assert_eq!(logger.reclaim_plan(3).unwrap().segments.len(), 1);
+}
+
 #[test]
 fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     // Live 2026-11-30 14:05Z-15:45Z: five archive reclaims of the g3 store (3,000-6,000
