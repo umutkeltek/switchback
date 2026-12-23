@@ -19,4 +19,4 @@ wasm = ["dep:wasmtime"]
 [dependencies]
 sb-core.workspace = true
 tracing.workspace = true
-wasmtime = { version = "50.0.4", optional = true }
+wasmtime = { version = "50.0.5", optional = true }
