@@ -931,10 +931,13 @@ async fn the_spawned_poller_refreshes_up_lanes_only() {
     assert!(listings(&fx.gpu) > before, "an up lane was not polled");
     fx.gpu.sleep();
     fx.state.capacity.observe_all().await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
     let asleep = listings(&fx.gpu);
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(listings(&fx.gpu), asleep, "a sleeping lane was polled");
+    tokio::time::sleep(Duration::from_millis(310)).await;
+    // One call may have been on its way when the machine went to sleep.
+    assert!(
+        listings(&fx.gpu) <= asleep + 1,
+        "a sleeping lane was polled"
+    );
     assert!(!fx.wakes.exists());
 }
 
@@ -1261,12 +1264,21 @@ async fn engine_named_example_serves_refreshes_and_wakes_a_model_after_restart()
 
     large.sleep();
     state.capacity.observe_all().await;
-    let before = listings(&large);
     assert!(!wakes.exists());
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     drop(state);
+    let old_app = Arc::downgrade(&store);
     drop(store);
+    // The old poller may still have a listing call on its way.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while old_app.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the old app did not stop");
+    let before = listings(&large);
     let restarted = app_on_store(
         &config_path,
         Arc::new(sb_store::SqliteStore::open(store_path.to_str().unwrap()).unwrap()),
