@@ -1,9 +1,6 @@
 //! First multimodal workload slice: jobs/artifacts/workflows exist as a
 //! metadata-safe API surface before real provider adapters land.
 
-#[path = "support/closed_port.rs"]
-mod closed_port;
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -1422,8 +1419,8 @@ async fn a_redirect_never_carries_the_comfyui_credential_to_another_origin() {
 // text, the failed job in `/v1/jobs` and the reply never quote it.
 #[tokio::test]
 async fn a_failed_call_with_a_query_credential_never_shows_the_secret() {
-    let closed_port = closed_port::ClosedPort::new();
-    let closed = closed_port.addr;
+    // The system never hands out port 1, so no other test can answer there.
+    let closed = "127.0.0.1:1";
     std::env::set_var("SB_TEST_COMFY_QUERY_KEY", COMFY_SECRET);
     let config = one_comfy_workflow(&format!("http://{closed}")).replace(
         "    type: comfyui\n",

@@ -7049,13 +7049,11 @@ local_executors:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let answering = format!("http://{}/health", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        // Bound without listening: it refuses, and nobody else gets the port.
-        let bound = tokio::net::TcpSocket::new_v4().unwrap();
-        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let closed = format!("http://{}/health", bound.local_addr().unwrap());
+        // The system never hands out port 1, so no other test can answer there.
+        let closed = "http://127.0.0.1:1/health";
         let probe = HttpHealthProbe::new(Duration::from_secs(3));
         assert_eq!(probe.check(&answering, None).await, ProbeAnswer::Down);
-        assert_eq!(probe.check(&closed, None).await, ProbeAnswer::Unreachable);
+        assert_eq!(probe.check(closed, None).await, ProbeAnswer::Unreachable);
     }
 
     // --- Shared machine power (`host:`) -------------------------------------

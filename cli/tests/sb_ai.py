@@ -7,7 +7,6 @@ import json
 import os
 import re
 import signal
-import socket
 import struct
 import subprocess
 import tempfile
@@ -83,15 +82,9 @@ def webp(chunk, width, height):
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
-CLOSED = []
-
-
-def closed_port():
-    """A port that refuses: bound but not listening, so nobody else gets it."""
-    if not CLOSED:
-        CLOSED.append(socket.socket())
-        CLOSED[0].bind(("127.0.0.1", 0))
-    return CLOSED[0].getsockname()[1]
+# A gateway that is not there. The system never hands out port 1, so no other
+# program can answer.
+DEAD_URL = "http://127.0.0.1:1"
 
 
 def lane(name, state="offline", host="box", **extra):
@@ -429,7 +422,7 @@ class SbAi(unittest.TestCase):
         (self.root / "xdg/switchback").mkdir(parents=True)
         self.fake = Fake()
         self.addCleanup(self.fake.close)
-        dead = f"http://127.0.0.1:{closed_port()}"
+        dead = DEAD_URL
         self.env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.root / "home"),
@@ -914,7 +907,7 @@ class SbAi(unittest.TestCase):
         run = self.sb("transcribe", str(self.wav()))
         self.assertEqual(run.returncode, 1)
         self.assertIn("the transcription failed: the gateway said 400: no eligible target for key [key]", run.stderr)
-        env = dict(self.env, SWITCHBACK_AI_URL=f"http://127.0.0.1:{closed_port()}")
+        env = dict(self.env, SWITCHBACK_AI_URL=DEAD_URL)
         run = self.sb("transcribe", str(self.wav()), env=env)
         self.assertEqual(run.returncode, 3)
         self.assertIn("does not answer", run.stderr)
@@ -1281,7 +1274,7 @@ class SbAi(unittest.TestCase):
         self.assertEqual(self.requests("POST", "/v1/hosts/one/power"), [])
 
     def test_off_with_an_unreachable_gateway_exits_3(self):
-        dead = f"http://127.0.0.1:{closed_port()}"
+        dead = DEAD_URL
         env = dict(self.env, SWITCHBACK_AI_URL=dead)
         run = self.sb("off", env=env)
         self.assertEqual(run.returncode, 3)
@@ -1658,13 +1651,13 @@ class SbAi(unittest.TestCase):
 
     def test_environment_wins_over_the_file(self):
         (self.root / "xdg/switchback/ai.env").write_text(
-            f"SWITCHBACK_AI_URL=http://127.0.0.1:{closed_port()}\nSWITCHBACK_AI_KEY=from-file\n")
+            f"SWITCHBACK_AI_URL={DEAD_URL}\nSWITCHBACK_AI_KEY=from-file\n")
         run = self.sb("status")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(self.fake.seen[0]["headers"].get("Authorization"), f"Bearer {KEY}")
 
     def test_unreachable_gateway_exits_3(self):
-        env = dict(self.env, SWITCHBACK_AI_URL=f"http://127.0.0.1:{closed_port()}")
+        env = dict(self.env, SWITCHBACK_AI_URL=DEAD_URL)
         for args in (["status"], ["image", "x", "--model", "flux"], ["hold", "5m"]):
             run = self.sb(*args, env=env)
             self.assertEqual(run.returncode, 3, (args, run.stderr))

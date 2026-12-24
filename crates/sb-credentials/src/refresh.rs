@@ -698,14 +698,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_token_fetcher_classifies_transport_failure_as_retryable() {
-        // Bound without listening: it refuses, and nobody else gets the port.
-        let bound = tokio::net::TcpSocket::new_v4().unwrap();
-        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = bound.local_addr().unwrap();
-
+        // The system never hands out port 1, so no other test can answer there.
         let error = HttpTokenFetcher::new()
             .refresh(
-                &format!("http://{address}/token"),
+                "http://127.0.0.1:1/token",
                 Some("client"),
                 None,
                 "refresh-token",

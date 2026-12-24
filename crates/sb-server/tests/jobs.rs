@@ -3,9 +3,6 @@
 //! wait or run, cancel for real, are bounded per tenant, and are never
 //! silently lost across a restart.
 
-#[path = "support/closed_port.rs"]
-mod closed_port;
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -425,8 +422,8 @@ async fn a_running_job_holds_its_lane_busy_and_a_cancel_interrupts_comfyui_and_f
 async fn a_job_waiting_for_a_wake_is_queued_and_a_cancel_drops_it_from_the_lane_queue() {
     let (comfy_url, fake) = spawn_comfy().await;
     // Health on a port that refuses: the lane stays down while it "wakes".
-    let closed_port = closed_port::ClosedPort::new();
-    let closed = closed_port.addr;
+    // The system never hands out port 1, so no other test can answer there.
+    let closed = "127.0.0.1:1";
     let config = managed_lane(
         &comfy_url,
         &format!("http://{closed}/system_stats"),
@@ -856,8 +853,8 @@ async fn a_blocking_request_whose_client_leaves_cancels_its_job_and_frees_the_la
 #[tokio::test]
 async fn a_job_on_a_lane_without_a_wake_command_ends_failed_instead_of_queued_forever() {
     let (comfy_url, fake) = spawn_comfy().await;
-    let closed_port = closed_port::ClosedPort::new();
-    let closed = closed_port.addr;
+    // The system never hands out port 1, so no other test can answer there.
+    let closed = "127.0.0.1:1";
     // No wake command, the lane down, and a one-second workflow timeout.
     let config = managed_lane(&comfy_url, &format!("http://{closed}/system_stats"), "").replace(
         "kind: image_generation",
