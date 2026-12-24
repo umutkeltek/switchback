@@ -176,7 +176,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+      # One codegen unit (Cargo.toml) keeps a single core busy for minutes. This
+      # job proves that the release profile builds and links; release.yml builds
+      # the shipped binaries with the profile as it is.
       - name: Release build
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: cargo build --workspace --release
 
   # Optional features (heavyweight deps): the sandboxed Wasm plugin tier and the
