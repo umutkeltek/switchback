@@ -83,10 +83,15 @@ def webp(chunk, width, height):
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
+CLOSED = []
+
+
 def closed_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A port that refuses: bound but not listening, so nobody else gets it."""
+    if not CLOSED:
+        CLOSED.append(socket.socket())
+        CLOSED[0].bind(("127.0.0.1", 0))
+    return CLOSED[0].getsockname()[1]
 
 
 def lane(name, state="offline", host="box", **extra):

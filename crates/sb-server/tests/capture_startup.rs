@@ -1,3 +1,6 @@
+#[path = "support/free_port.rs"]
+mod free_port;
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,11 +19,6 @@ impl Drop for Recorder {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 #[tokio::test]
@@ -58,8 +56,8 @@ async fn existing_index_serves_multiple_body_proxies_without_archive_recovery() 
         .await
         .unwrap();
     });
-    let ports = [free_port(), free_port()];
-    let gateway_port = free_port();
+    let ports = [free_port::free_port(), free_port::free_port()];
+    let gateway_port = free_port::free_port();
     let proxies: Vec<_> = ports
         .iter()
         .zip(["hermes", "prime"])

@@ -698,9 +698,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_token_fetcher_classifies_transport_failure_as_retryable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        // Bound without listening: it refuses, and nobody else gets the port.
+        let bound = tokio::net::TcpSocket::new_v4().unwrap();
+        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = bound.local_addr().unwrap();
 
         let error = HttpTokenFetcher::new()
             .refresh(

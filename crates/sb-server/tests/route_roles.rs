@@ -4,6 +4,9 @@
 //! refuse writes with their reason, and every target is checked before
 //! anything is written.
 
+#[path = "support/closed_port.rs"]
+mod closed_port;
+
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -452,10 +455,8 @@ async fn writes_are_checked_before_anything_is_written() {
 async fn a_failed_check_writes_nothing() {
     let (one, _) = spawn_engine("one").await;
     // `two` points at a port nothing listens on.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let closed_port = closed_port::ClosedPort::new();
+    let closed = format!("http://{}", closed_port.addr);
     let (cfg_path, db) = temp_paths("check");
     std::fs::write(&cfg_path, config(&one, &closed, "one/m")).unwrap();
     let gw = spawn_gateway(&cfg_path, &db).await;
@@ -620,10 +621,8 @@ async fn setup_plans_and_partially_applies_with_lock_protection_and_cas_undo() {
 #[tokio::test]
 async fn setup_failed_model_check_restores_even_a_newly_locked_document() {
     let (one, _) = spawn_engine("one").await;
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let closed_port = closed_port::ClosedPort::new();
+    let closed = format!("http://{}", closed_port.addr);
     let (config_path, db) = temp_paths("setup-check");
     std::fs::write(&config_path, config(&one, &closed, "one/m")).unwrap();
     let gw = spawn_gateway(&config_path, &db).await;

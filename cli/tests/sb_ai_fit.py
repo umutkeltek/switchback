@@ -5,7 +5,6 @@ recorded fixture or from a GGUF header built in this file."""
 
 import json
 import os
-import socket
 import struct
 import subprocess
 import sys
@@ -306,10 +305,8 @@ class Index:
         self.headers = headers
         self.seen = []
         self.lock = threading.Lock()
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
-        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), self.handler())
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -408,16 +405,10 @@ class Redirects:
     def __init__(self):
         self.seen = []
         self.lock = threading.Lock()
-        self.ports = []
-        for _ in range(2):
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 0))
-                self.ports.append(probe.getsockname()[1])
-        self.servers = []
-        for index in range(2):
-            server = ThreadingHTTPServer(("127.0.0.1", self.ports[index]),
-                                         self.handler(index))
-            self.servers.append(server)
+        self.servers = [ThreadingHTTPServer(("127.0.0.1", 0), self.handler(index))
+                        for index in range(2)]
+        self.ports = [server.server_address[1] for server in self.servers]
+        for server in self.servers:
             threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def url(self, index, path=""):
