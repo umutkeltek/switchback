@@ -1,0 +1,44 @@
+name: Scheduled checks
+
+# What can turn red without a change in this repository: a new advisory, a new
+# compiler. It runs by itself, so it never blocks a code check; a red run is
+# mailed by GitHub, and a new advisory also gets an issue.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, .cargo/audit.toml, .github/workflows/scheduled.yml]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    # rustsec/audit-check posts a check run + opens issues for new advisories.
+    permissions:
+      contents: read
+      checks: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  newest-compiler:
+    name: clippy on the newest stable Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - name: Install the newest stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Clippy (deny warnings)
+        run: cargo +stable clippy --workspace --all-targets

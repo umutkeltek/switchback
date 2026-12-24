@@ -386,7 +386,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once it reache
 - **Endpoint auth middleware**: when a key is configured, all `/v1/*` and
   `/cp/v1/*` endpoints require it (not just inference).
 - **CI** (`.github/workflows/ci.yml`): fmt, clippy (`-D warnings`), test, release
-  build, optional-feature job, and `cargo audit`.
+  build, optional-feature job; `cargo audit` in `scheduled.yml`.
 - **Distribution**: `Dockerfile` (multi-stage, non-root) + release workflow
   (cross-platform binaries with checksums + multi-arch GHCR image on `v*` tags),
   `config/quickstart.yaml` (zero-setup mock config), and community-health files
