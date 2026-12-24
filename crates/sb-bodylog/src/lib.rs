@@ -2069,11 +2069,7 @@ impl BodyLogger {
             "ALTER TABLE body_segments ADD COLUMN segment_sha256 TEXT",
         )?;
         set_private_file(&self.index_path)?;
-        for sidecar in [wal_path(&self.index_path), shm_path(&self.index_path)] {
-            if sidecar.exists() {
-                set_private_file(&sidecar)?;
-            }
-        }
+        set_private_sidecars(&self.index_path)?;
         Ok(())
     }
 
@@ -3216,6 +3212,18 @@ fn set_private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// SQLite removes both files when the last other connection closes, at any moment
+/// between two steps here. A file that is gone needs no permissions.
+fn set_private_sidecars(index_path: &Path) -> Result<()> {
+    for sidecar in [wal_path(index_path), shm_path(index_path)] {
+        match set_private_file(&sidecar) {
+            Err(error) if error.io_kind == Some(std::io::ErrorKind::NotFound) => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
 fn set_owner_only(opts: &mut OpenOptions) {
     #[cfg(unix)]
     {
@@ -3708,11 +3716,7 @@ fn open_index_connection_with_busy_timeout(
 ) -> Result<Connection> {
     let conn = Connection::open(path)?;
     set_private_file(path)?;
-    for sidecar in [wal_path(path), shm_path(path)] {
-        if sidecar.exists() {
-            set_private_file(&sidecar)?;
-        }
-    }
+    set_private_sidecars(path)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
     Ok(conn)
 }
@@ -3939,6 +3943,36 @@ fn month_from_number(month: u8) -> Option<Month> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_index_opens_while_another_connection_removes_its_sidecar_files() {
+        let root = std::env::temp_dir().join(format!(
+            "sb-sidecar-removal-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let index = root.join("index.sqlite");
+        Connection::open(&index).unwrap();
+        let sidecar = wal_path(&index);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    fs::write(&sidecar, b"").unwrap();
+                    fs::remove_file(&sidecar).unwrap();
+                }
+            });
+            let failed = (0..20_000)
+                .filter_map(|_| open_index_connection(&index).err())
+                .map(|error| error.to_string())
+                .next();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn capture_preparation_leaves_the_index_available_to_an_independent_writer() {
