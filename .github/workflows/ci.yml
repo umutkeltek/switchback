@@ -50,7 +50,7 @@ jobs:
       matrix:
         include:
           - part: libraries
-            run: cargo test --workspace --exclude sb-server
+            run: cargo test --workspace --exclude sb-server --features sb-store/eval
           - part: server
             run: cargo test -p sb-server --lib --bins && cargo test -p sb-server --doc
           - part: server-integration
@@ -71,6 +71,19 @@ jobs:
         with:
           shared-key: test-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The server switches on features of the libraries. Without the server in
+      # the build, a feature nobody names here would take its tests with it.
+      - name: Libraries are tested with the features the server uses
+        if: matrix.part == 'libraries'
+        run: |
+          features() {
+            cargo tree --locked "$@" -e normal,build,dev --prefix none -f '{p} [{f}]' \
+              | grep '^sb-' | grep -v '^sb-server ' | sed 's/ (\*)$//' | sort -u
+          }
+          features --workspace > "$RUNNER_TEMP/all"
+          features --workspace --exclude sb-server --features sb-store/eval > "$RUNNER_TEMP/libraries"
+          test -s "$RUNNER_TEMP/all"
+          diff "$RUNNER_TEMP/all" "$RUNNER_TEMP/libraries"
       - name: Test
         run: ${{ matrix.run }}
 
