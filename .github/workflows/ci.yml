@@ -41,7 +41,7 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets
 
-  # The three parts together are `cargo test --workspace`.
+  # The four parts together are `cargo test --workspace`.
   test:
     name: test (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -53,8 +53,14 @@ jobs:
             run: cargo test --workspace --exclude sb-server --features sb-store/eval
           - part: server
             run: cargo test -p sb-server --lib --bins && cargo test -p sb-server --doc
-          - part: server-integration
-            run: cargo test -p sb-server --test '*'
+          - part: server-integration a-m
+            run: cargo test -p sb-server --test '[a-m]*'
+          - part: server-integration n-z
+            run: cargo test -p sb-server --test '[!a-m]*'
+    env:
+      # Line numbers in a backtrace, without the rest of the debug data: 60 test
+      # programs link much sooner.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
