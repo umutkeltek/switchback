@@ -74,6 +74,11 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
 /// `sb body reclaim` died mid-run with "database is locked" on a busy host.
 /// Background maintenance can afford to wait its turn for the writer instead.
 const SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Reader busy timeout. In WAL mode a reader waits only while another process
+/// recovers the log or, as the last one to close the index, folds the log back
+/// into it. On a slow disk that takes longer than the hot-path limit, and a
+/// query or a status poll has no request behind it that must not wait.
+const SQLITE_READ_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Longest stretch a maintenance pass (drain, recovery, reclaim, restore) keeps
 /// writing the shared index before it stops for [`MAINTENANCE_WRITER_TURN`].
 const MAINTENANCE_WRITE_BURST: Duration = Duration::from_millis(100);
@@ -1162,7 +1167,7 @@ impl BodyLogger {
 
     pub fn query_events(&self, query: BodyEventQuery) -> Result<Vec<BodyRecord>> {
         let limit = query.limit.clamp(1, 1000) as i64;
-        let conn = open_index_connection(&self.index_path)?;
+        let conn = open_index_connection_for_reading(&self.index_path)?;
         match (
             query.request_id.as_deref(),
             query.capture_stage,
@@ -1218,7 +1223,7 @@ impl BodyLogger {
     /// [`BodyLogger::status`]; the threshold is exposed so tests can exercise
     /// the large-DB path without a multi-hundred-MB fixture.
     pub fn status_with_precise_limit(&self, precise_size_limit_bytes: u64) -> Result<BodyStatus> {
-        let conn = open_index_connection(&self.index_path)?;
+        let conn = open_index_connection_for_reading(&self.index_path)?;
         let db_bytes = fs::metadata(&self.index_path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
@@ -3690,6 +3695,11 @@ fn open_index_connection(path: &Path) -> Result<Connection> {
 /// out the live writer rather than abort a whole batch on the first contention.
 fn open_index_connection_for_maintenance(path: &Path) -> Result<Connection> {
     open_index_connection_with_busy_timeout(path, SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS)
+}
+
+/// Index connection for queries and status: see [`SQLITE_READ_BUSY_TIMEOUT_MS`].
+fn open_index_connection_for_reading(path: &Path) -> Result<Connection> {
+    open_index_connection_with_busy_timeout(path, SQLITE_READ_BUSY_TIMEOUT_MS)
 }
 
 fn open_index_connection_with_busy_timeout(

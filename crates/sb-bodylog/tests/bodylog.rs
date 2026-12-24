@@ -702,6 +702,47 @@ fn locked_index_write_fails_with_bounded_wait() {
     assert_eq!(status.local_segment_count, 0);
 }
 
+/// Another process holds the whole index for a moment, as the last one to close
+/// it does while it folds the log back. That took longer than the 250 ms of the
+/// capture path on a slow disk, and the reader failed with "database is locked".
+#[test]
+fn readers_wait_while_another_process_holds_the_whole_index() {
+    let root = temp_root("reader-waits");
+    let config = BodyLoggerConfig {
+        state_dir: root.join("state"),
+        archive_root: root.join("archive"),
+        legacy_jsonl: None,
+        inline_threshold_bytes: 16,
+    };
+    let writer = BodyLogger::new(config.clone()).unwrap();
+    writer.record(input("tap_kept", b"kept body")).unwrap();
+    let index_path = writer.status().unwrap().index_path;
+    drop(writer);
+
+    let hold_index = || {
+        let (held, wait_until_held) = std::sync::mpsc::channel();
+        let index_path = index_path.clone();
+        let holder = std::thread::spawn(move || {
+            let locker = rusqlite::Connection::open(index_path).unwrap();
+            locker
+                .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+                .unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        wait_until_held.recv().unwrap();
+        holder
+    };
+
+    let reader = BodyLogger::open_existing(config).unwrap().unwrap();
+    let holder = hold_index();
+    assert_eq!(reader.latest_events(10).unwrap().len(), 1);
+    holder.join().unwrap();
+    let holder = hold_index();
+    assert_eq!(reader.status().unwrap().events, 1);
+    holder.join().unwrap();
+}
+
 #[test]
 fn open_existing_does_not_create_missing_index() {
     let root = temp_root("open-existing-missing");
