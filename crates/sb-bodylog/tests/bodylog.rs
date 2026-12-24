@@ -5876,7 +5876,7 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     // lock, the newest copy of every body hash in the segment. The empty body is in almost
     // every segment and had 487,190 events, so each lookup sorted all of them (5 s cold).
     // Its blob already pointed at a newer segment that still held it; nothing had to move.
-    const SEGMENTS: i64 = 12;
+    const SEGMENTS: i64 = 60;
     let root = memory_root("reclaim-live-writer-turn");
     let state_dir = root.join("state");
     let logger = BodyLogger::new(BodyLoggerConfig {
@@ -5937,6 +5937,7 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     assert_eq!(plan.segments.len(), SEGMENTS as usize);
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (first_write, writing) = std::sync::mpsc::channel();
     let writer = {
         let stop = std::sync::Arc::clone(&stop);
         let index = index.clone();
@@ -5948,12 +5949,14 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
                 n += 1;
                 let (waited, attempts, _) = live_like_write(&index, 1_000_000 + n);
                 waits.push(waited);
+                let _ = first_write.send(());
                 most_attempts = most_attempts.max(attempts);
                 std::thread::sleep(Duration::from_millis(5));
             }
             (waits, most_attempts)
         })
     };
+    writing.recv().unwrap();
     let started = Instant::now();
     let report = logger
         .reclaim_verified_segments(
