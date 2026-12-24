@@ -193,7 +193,7 @@ impl BodyLogger {
         options.read(true).write(true);
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let lock = options.open(&lock_path)?;
+        let lock = LockFile(options.open(&lock_path)?);
         if lock.metadata()?.dev() != lock_identity.dev()
             || lock.metadata()?.ino() != lock_identity.ino()
         {

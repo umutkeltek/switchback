@@ -443,7 +443,7 @@ struct ActiveSegment {
     storage: &'static str,
     bucket_start_ms: i64,
     last_write_at_unix_ms: i64,
-    lock_file: Arc<fs::File>,
+    lock_file: Arc<LockFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2886,7 +2886,28 @@ fn unlock_file(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-fn try_acquire_segment_lock(segment: &Path) -> Result<Option<fs::File>> {
+/// A lock file that is unlocked when dropped. Closing it is not enough: a child
+/// process that is just starting holds a copy of every open file until it runs
+/// its program, and the lock would stay taken that long.
+#[derive(Debug)]
+struct LockFile(fs::File);
+
+impl std::ops::Deref for LockFile {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // Best effort in Drop; the last close also releases the lock.
+        let _ = unlock_file(&self.0);
+    }
+}
+
+fn try_acquire_segment_lock(segment: &Path) -> Result<Option<LockFile>> {
     let lock_path = segment_lock_path(segment);
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -2909,7 +2930,7 @@ fn try_acquire_segment_lock(segment: &Path) -> Result<Option<fs::File>> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     if try_lock_file(&file)? {
-        Ok(Some(file))
+        Ok(Some(LockFile(file)))
     } else {
         Ok(None)
     }
