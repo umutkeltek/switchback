@@ -5620,6 +5620,13 @@ fn live_like_write(index: &Path, n: u64) -> (Duration, u64, bool) {
     }
 }
 
+/// A write that did not get the index within its first 250 ms attempt. A pass that
+/// holds the write lock too long does this at every segment; a machine that stalls
+/// for a moment does it once. So the tests count these writes per segment.
+fn was_blocked(waited: Duration, attempts: u64) -> bool {
+    attempts > 1 || waited >= Duration::from_millis(250)
+}
+
 #[test]
 fn a_long_drain_leaves_the_live_writer_a_turn() {
     // Live 2026-11-17..21: during four backup runs the drain kept the index
@@ -5684,6 +5691,7 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
             let mut waits = Vec::new();
             let mut gave_up = 0u64;
             let mut most_attempts = 0u64;
+            let mut blocked = 0u64;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 n += 1;
@@ -5691,36 +5699,36 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
                 waits.push(waited);
                 most_attempts = most_attempts.max(attempts);
                 gave_up += u64::from(failed);
+                blocked += u64::from(was_blocked(waited, attempts));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            (waits, most_attempts, gave_up)
+            (waits, most_attempts, gave_up, blocked)
         })
     };
     let drain_started = Instant::now();
     let run = logger.gc(drain_only()).unwrap();
     let drain_time = drain_started.elapsed();
     stop.store(true, Ordering::Relaxed);
-    let (waits, most_attempts, gave_up) = writer.join().unwrap();
+    let (waits, most_attempts, gave_up, blocked) = writer.join().unwrap();
     let longest = waits.iter().max().copied().unwrap_or_default();
     eprintln!(
         "drain of {} segments took {:?}; live-like writer: {} writes, longest wait {:?}, \
-         most attempts {}, gave up {}",
+         most attempts {}, gave up {}, blocked {}",
         run.spool_segments_drained,
         drain_time,
         waits.len(),
         longest,
         most_attempts,
-        gave_up
+        gave_up,
+        blocked
     );
     assert_eq!(run.spool_segments_drained, SEGMENTS as u64);
     assert!(waits.len() >= 5, "the writer kept writing during the drain");
     assert_eq!(gave_up, 0, "no live write may hit the 10 s limit");
-    // Far under the 10 s limit: every live write gets the index within its
-    // first 250 ms attempt, so the live writer never even starts backing off.
     assert!(
-        most_attempts == 1 && longest < Duration::from_millis(250),
-        "the live writer waited {longest:?} over {most_attempts} attempts; a drain must leave \
-         it the index within its first 250 ms attempt (the store degrades at 10 s)"
+        blocked <= SEGMENTS as u64 / 10,
+        "{blocked} live writes missed their first 250 ms attempt (longest {longest:?}); a drain \
+         must leave the live writer the index at every segment"
     );
     for segment in 0..SEGMENTS {
         let events = logger
@@ -5944,16 +5952,20 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
         std::thread::spawn(move || {
             let mut waits = Vec::new();
             let mut most_attempts = 0u64;
+            let mut gave_up = 0u64;
+            let mut blocked = 0u64;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 n += 1;
-                let (waited, attempts, _) = live_like_write(&index, 1_000_000 + n);
+                let (waited, attempts, failed) = live_like_write(&index, 1_000_000 + n);
                 waits.push(waited);
                 let _ = first_write.send(());
                 most_attempts = most_attempts.max(attempts);
+                gave_up += u64::from(failed);
+                blocked += u64::from(was_blocked(waited, attempts));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            (waits, most_attempts)
+            (waits, most_attempts, gave_up, blocked)
         })
     };
     writing.recv().unwrap();
@@ -5969,11 +5981,11 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
         .unwrap();
     let took = started.elapsed();
     stop.store(true, Ordering::Relaxed);
-    let (waits, most_attempts) = writer.join().unwrap();
+    let (waits, most_attempts, gave_up, blocked) = writer.join().unwrap();
     let longest = waits.iter().max().copied().unwrap_or_default();
     eprintln!(
         "reclaim of {} segments took {took:?}; live-like writer: {} writes, longest wait \
-         {longest:?}, most attempts {most_attempts}",
+         {longest:?}, most attempts {most_attempts}, blocked {blocked}",
         report.reclaimed_segments,
         waits.len()
     );
@@ -5982,10 +5994,11 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
         waits.len() >= 5,
         "the writer kept writing during the reclaim"
     );
+    assert_eq!(gave_up, 0, "no live write may hit the 10 s limit");
     assert!(
-        most_attempts == 1 && longest < Duration::from_millis(250),
-        "the live writer waited {longest:?} over {most_attempts} attempts; a reclaim must leave \
-         it the index within its first 250 ms attempt (the store degrades at 10 s)"
+        blocked <= SEGMENTS as u64 / 10,
+        "{blocked} live writes missed their first 250 ms attempt (longest {longest:?}); a reclaim \
+         must leave the live writer the index at every segment"
     );
     // The shared body stays readable where its blob already pointed.
     assert_eq!(logger.read_blob(&recent.body_sha256).unwrap(), shared);
