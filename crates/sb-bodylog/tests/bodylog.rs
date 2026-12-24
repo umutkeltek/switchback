@@ -2516,18 +2516,19 @@ fn sealed_projection_missing_its_manifest_fails_backup_planning_loudly() {
 }
 
 fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    backed_spool_fixture_at(temp_root(tag), |_| {})
+    backed_spool_fixture_at(temp_root(tag), tag, |_| {})
 }
 
 fn backed_spool_fixture_with(
     tag: &str,
     after_backup: impl FnOnce(&BodyLogger),
 ) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    backed_spool_fixture_at(temp_root(tag), after_backup)
+    backed_spool_fixture_at(temp_root(tag), tag, after_backup)
 }
 
 fn backed_spool_fixture_at(
     root: TempRoot,
+    tag: &str,
     after_backup: impl FnOnce(&BodyLogger),
 ) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
     let mount = root.join("mount");
@@ -5789,8 +5790,9 @@ fn draining_one_segment_with_many_records_leaves_the_live_writer_a_turn() {
     // limit six times and the store dropped 15 bodies. The row count here makes the
     // same transaction long on a fast disk.
     const ROWS: u64 = 150_000;
+    let tag = "drain-many-records";
     let (_root, logger, source, _archive, _catalog) =
-        backed_spool_fixture_at(memory_root("drain-many-records"), |_| {});
+        backed_spool_fixture_at(memory_root(tag), tag, |_| {});
     let index = PathBuf::from(logger.status().unwrap().index_path);
     let source = source.to_string_lossy().into_owned();
     add_index_rows(&index, &source, ROWS);
