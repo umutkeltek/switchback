@@ -247,9 +247,10 @@ impl BodyLogger {
         if already_sealed {
             owned_regular(&manifest_path)?;
         }
-        // Same leash as the live writer: maintenance transactions are short, so
-        // waiting out one live write is cheaper than failing the recovery.
-        let mut conn = open_index_connection(&self.index_path)?;
+        // The longer wait of maintenance, not the 250 ms of the live writer: on a
+        // slow disk one live write takes longer than that, and waiting it out is
+        // cheaper than failing the recovery.
+        let mut conn = open_index_connection_for_maintenance(&self.index_path)?;
         if !already_sealed {
             tracing::info!(stage="validate_immutable_segment",segment=%path.display(),"selected recovery progress");
             let mut summary = streaming::SegmentSummary::default();
@@ -380,7 +381,10 @@ mod tests {
     }
     impl Fixture {
         fn new(abandon: bool) -> Self {
-            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            Self::new_in(&std::env::temp_dir(), abandon)
+        }
+        fn new_in(folder: &Path, abandon: bool) -> Self {
+            let root = folder.canonicalize().unwrap().join(format!(
                 "sb-selected-{}-{}",
                 std::process::id(),
                 NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed)
@@ -467,7 +471,15 @@ mod tests {
     fn selected_recovery_of_a_large_segment_leaves_the_live_writer_a_turn() {
         // Live 2026-11-19 23:10Z: recovering one abandoned 14.5 MB segment in a
         // single transaction kept the live writer out past its 10 s limit.
-        let f = Fixture::new(false);
+        // In memory where the system has such a folder: the writer's wait below
+        // is then the time recovery holds the index, not the time a busy disk takes.
+        let memory = Path::new("/dev/shm");
+        let folder = if memory.is_dir() {
+            memory.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let f = Fixture::new_in(&folder, false);
         for n in 0..6_000u64 {
             f.logger
                 .record_segmented_at(
@@ -533,6 +545,27 @@ mod tests {
             most_attempts == 1 && longest < Duration::from_millis(250),
             "the live writer waited {longest:?} over {most_attempts} attempts during recovery"
         );
+    }
+
+    /// On a slow disk one live write held the index longer than 250 ms, and the
+    /// recovery failed with "database is locked".
+    #[test]
+    fn selected_recovery_waits_out_a_slow_live_write() {
+        let f = Fixture::new(true);
+        let (held, wait_until_held) = std::sync::mpsc::channel();
+        let index = f.logger.index_path.clone();
+        let live_write = std::thread::spawn(move || {
+            let mut conn = Connection::open(index).unwrap();
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1_000));
+            transaction.commit().unwrap();
+        });
+        wait_until_held.recv().unwrap();
+        assert_eq!(f.recover().unwrap().record_count, 1);
+        live_write.join().unwrap();
     }
 
     #[test]

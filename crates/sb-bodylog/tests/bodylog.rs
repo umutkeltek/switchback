@@ -40,8 +40,24 @@ impl Drop for TempRoot {
 }
 
 fn temp_root(tag: &str) -> TempRoot {
+    temp_root_in(&std::env::temp_dir(), tag)
+}
+
+/// In memory where the system has such a folder. For the tests that time how
+/// long maintenance keeps the live writer waiting: their limit is about the index
+/// lock, and on a busy disk they would time the disk instead.
+fn memory_root(tag: &str) -> TempRoot {
+    let memory = Path::new("/dev/shm");
+    if memory.is_dir() {
+        temp_root_in(memory, tag)
+    } else {
+        temp_root(tag)
+    }
+}
+
+fn temp_root_in(folder: &Path, tag: &str) -> TempRoot {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    let root = folder.join(format!(
         "switchback-bodylog-{tag}-{}-{id}",
         std::process::id()
     ));
@@ -2500,14 +2516,20 @@ fn sealed_projection_missing_its_manifest_fails_backup_planning_loudly() {
 }
 
 fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    backed_spool_fixture_with(tag, |_| {})
+    backed_spool_fixture_at(temp_root(tag), |_| {})
 }
 
 fn backed_spool_fixture_with(
     tag: &str,
     after_backup: impl FnOnce(&BodyLogger),
 ) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    let root = temp_root(tag);
+    backed_spool_fixture_at(temp_root(tag), after_backup)
+}
+
+fn backed_spool_fixture_at(
+    root: TempRoot,
+    after_backup: impl FnOnce(&BodyLogger),
+) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
     let mount = root.join("mount");
     fs::write(&mount, b"offline").unwrap();
     let archive = mount.join("capture");
@@ -5607,7 +5629,7 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
     // so the old per-segment transaction takes about 0.5 s, as the live drains
     // did (532 segments in 247 s on 11-20 05:11Z, 41 in 67 s at 23:11Z).
     const SEGMENTS: i64 = 30;
-    let root = temp_root("drain-live-writer-turn");
+    let root = memory_root("drain-live-writer-turn");
     let archive = offline_shared_archive(&root);
     let state_dir = root.join("state");
     let logger = BodyLogger::new(BodyLoggerConfig {
@@ -5767,7 +5789,8 @@ fn draining_one_segment_with_many_records_leaves_the_live_writer_a_turn() {
     // limit six times and the store dropped 15 bodies. The row count here makes the
     // same transaction long on a fast disk.
     const ROWS: u64 = 150_000;
-    let (_root, logger, source, _archive, _catalog) = backed_spool_fixture("drain-many-records");
+    let (_root, logger, source, _archive, _catalog) =
+        backed_spool_fixture_at(memory_root("drain-many-records"), |_| {});
     let index = PathBuf::from(logger.status().unwrap().index_path);
     let source = source.to_string_lossy().into_owned();
     add_index_rows(&index, &source, ROWS);
@@ -5852,7 +5875,7 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     // every segment and had 487,190 events, so each lookup sorted all of them (5 s cold).
     // Its blob already pointed at a newer segment that still held it; nothing had to move.
     const SEGMENTS: i64 = 12;
-    let root = temp_root("reclaim-live-writer-turn");
+    let root = memory_root("reclaim-live-writer-turn");
     let state_dir = root.join("state");
     let logger = BodyLogger::new(BodyLoggerConfig {
         state_dir: state_dir.clone(),
