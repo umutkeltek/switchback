@@ -31,9 +31,11 @@ jobs:
           packages: libdbus-1-dev pkg-config zsh ripgrep
       - name: Install the pinned Rust toolchain
         run: rustup set profile minimal && rustup toolchain install
+      # Only main fills the caches (10 GB per repository); pull requests read them.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (deny warnings)
@@ -68,6 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: ${{ matrix.run }}
 
@@ -143,6 +146,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native account and usage integration
         run: |
           cargo build -p sb-server --bin switchback
@@ -181,6 +185,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Release build
         run: cargo build --workspace --release
 
@@ -209,5 +214,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: features-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build or test
         run: ${{ matrix.run }}
