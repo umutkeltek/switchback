@@ -13,6 +13,11 @@ env:
 # The jobs run side by side; the answer time is the slowest one. Default-feature
 # jobs pull no heavyweight optional deps (wasmtime / opentelemetry stay behind
 # features). The advisory feed is not asked here: see scheduled.yml.
+# A newer push to a pull request replaces its older run. Runs on main all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: fmt + clippy
