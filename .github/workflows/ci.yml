@@ -77,7 +77,7 @@ jobs:
         if: matrix.part == 'libraries'
         run: |
           features() {
-            cargo tree --locked "$@" -e normal,build,dev --prefix none -f '{p} [{f}]' \
+            cargo tree --color never --locked "$@" -e normal,build,dev --prefix none -f '{p} [{f}]' \
               | grep '^sb-' | grep -v '^sb-server ' | sed 's/ (\*)$//' | sort -u
           }
           features --workspace > "$RUNNER_TEMP/all"
