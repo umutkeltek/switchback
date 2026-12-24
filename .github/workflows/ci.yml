@@ -187,11 +187,13 @@ jobs:
   release-build:
     name: release build
     runs-on: ubuntu-latest
-    # One codegen unit (Cargo.toml) keeps a single core busy for minutes. This
-    # job proves that the release profile builds and links; release.yml builds
-    # the shipped binaries with the profile as it is.
+    # This job proves that the release profile compiles and links, thin LTO
+    # included. Nothing runs the result, so it is not optimized: that took four
+    # to six minutes without a cache. release.yml builds the shipped binaries
+    # with the profile as it is.
     env:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
     steps:
       - uses: actions/checkout@v4
       # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
