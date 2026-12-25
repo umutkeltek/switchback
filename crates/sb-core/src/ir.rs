@@ -710,7 +710,7 @@ impl EngineTimings {
 }
 
 fn rate(tokens: u64, ms: f64) -> Option<f64> {
-    (tokens > 0 && ms.is_finite() && ms > 0.0).then(|| tokens as f64 / (ms / 1000.0))
+    (tokens > 0 && ms.is_finite() && ms > 0.0).then_some(tokens as f64 / (ms / 1000.0))
 }
 
 impl Usage {
