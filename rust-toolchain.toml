@@ -1,3 +1,6 @@
+# One exact version, so a new compiler release never turns an unchanged commit
+# red. The scheduled checks (.github/workflows/scheduled.yml) try the newest
+# stable release every day and say when it is time to move on.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

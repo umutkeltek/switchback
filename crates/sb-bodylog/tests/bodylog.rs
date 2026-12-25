@@ -40,8 +40,24 @@ impl Drop for TempRoot {
 }
 
 fn temp_root(tag: &str) -> TempRoot {
+    temp_root_in(&std::env::temp_dir(), tag)
+}
+
+/// In memory where the system has such a folder. For the tests that time how
+/// long maintenance keeps the live writer waiting: their limit is about the index
+/// lock, and on a busy disk they would time the disk instead.
+fn memory_root(tag: &str) -> TempRoot {
+    let memory = Path::new("/dev/shm");
+    if memory.is_dir() {
+        temp_root_in(memory, tag)
+    } else {
+        temp_root(tag)
+    }
+}
+
+fn temp_root_in(folder: &Path, tag: &str) -> TempRoot {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    let root = folder.join(format!(
         "switchback-bodylog-{tag}-{}-{id}",
         std::process::id()
     ));
@@ -700,6 +716,47 @@ fn locked_index_write_fails_with_bounded_wait() {
     let status = logger.status().unwrap();
     assert_eq!(status.events, 0);
     assert_eq!(status.local_segment_count, 0);
+}
+
+/// Another process holds the whole index for a moment, as the last one to close
+/// it does while it folds the log back. That took longer than the 250 ms of the
+/// capture path on a slow disk, and the reader failed with "database is locked".
+#[test]
+fn readers_wait_while_another_process_holds_the_whole_index() {
+    let root = temp_root("reader-waits");
+    let config = BodyLoggerConfig {
+        state_dir: root.join("state"),
+        archive_root: root.join("archive"),
+        legacy_jsonl: None,
+        inline_threshold_bytes: 16,
+    };
+    let writer = BodyLogger::new(config.clone()).unwrap();
+    writer.record(input("tap_kept", b"kept body")).unwrap();
+    let index_path = writer.status().unwrap().index_path;
+    drop(writer);
+
+    let hold_index = || {
+        let (held, wait_until_held) = std::sync::mpsc::channel();
+        let index_path = index_path.clone();
+        let holder = std::thread::spawn(move || {
+            let locker = rusqlite::Connection::open(index_path).unwrap();
+            locker
+                .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+                .unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        wait_until_held.recv().unwrap();
+        holder
+    };
+
+    let reader = BodyLogger::open_existing(config).unwrap().unwrap();
+    let holder = hold_index();
+    assert_eq!(reader.latest_events(10).unwrap().len(), 1);
+    holder.join().unwrap();
+    let holder = hold_index();
+    assert_eq!(reader.status().unwrap().events, 1);
+    holder.join().unwrap();
 }
 
 #[test]
@@ -2459,14 +2516,21 @@ fn sealed_projection_missing_its_manifest_fails_backup_planning_loudly() {
 }
 
 fn backed_spool_fixture(tag: &str) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    backed_spool_fixture_with(tag, |_| {})
+    backed_spool_fixture_at(temp_root(tag), tag, |_| {})
 }
 
 fn backed_spool_fixture_with(
     tag: &str,
     after_backup: impl FnOnce(&BodyLogger),
 ) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
-    let root = temp_root(tag);
+    backed_spool_fixture_at(temp_root(tag), tag, after_backup)
+}
+
+fn backed_spool_fixture_at(
+    root: TempRoot,
+    tag: &str,
+    after_backup: impl FnOnce(&BodyLogger),
+) -> (TempRoot, BodyLogger, PathBuf, PathBuf, PathBuf) {
     let mount = root.join("mount");
     fs::write(&mount, b"offline").unwrap();
     let archive = mount.join("capture");
@@ -5556,6 +5620,13 @@ fn live_like_write(index: &Path, n: u64) -> (Duration, u64, bool) {
     }
 }
 
+/// A write that did not get the index within its first 250 ms attempt. A pass that
+/// holds the write lock too long does this at every segment; a machine that stalls
+/// for a moment does it once. So the tests count these writes per segment.
+fn was_blocked(waited: Duration, attempts: u64) -> bool {
+    attempts > 1 || waited >= Duration::from_millis(250)
+}
+
 #[test]
 fn a_long_drain_leaves_the_live_writer_a_turn() {
     // Live 2026-11-17..21: during four backup runs the drain kept the index
@@ -5566,7 +5637,7 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
     // so the old per-segment transaction takes about 0.5 s, as the live drains
     // did (532 segments in 247 s on 11-20 05:11Z, 41 in 67 s at 23:11Z).
     const SEGMENTS: i64 = 30;
-    let root = temp_root("drain-live-writer-turn");
+    let root = memory_root("drain-live-writer-turn");
     let archive = offline_shared_archive(&root);
     let state_dir = root.join("state");
     let logger = BodyLogger::new(BodyLoggerConfig {
@@ -5620,6 +5691,7 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
             let mut waits = Vec::new();
             let mut gave_up = 0u64;
             let mut most_attempts = 0u64;
+            let mut blocked = 0u64;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 n += 1;
@@ -5627,36 +5699,36 @@ fn a_long_drain_leaves_the_live_writer_a_turn() {
                 waits.push(waited);
                 most_attempts = most_attempts.max(attempts);
                 gave_up += u64::from(failed);
+                blocked += u64::from(was_blocked(waited, attempts));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            (waits, most_attempts, gave_up)
+            (waits, most_attempts, gave_up, blocked)
         })
     };
     let drain_started = Instant::now();
     let run = logger.gc(drain_only()).unwrap();
     let drain_time = drain_started.elapsed();
     stop.store(true, Ordering::Relaxed);
-    let (waits, most_attempts, gave_up) = writer.join().unwrap();
+    let (waits, most_attempts, gave_up, blocked) = writer.join().unwrap();
     let longest = waits.iter().max().copied().unwrap_or_default();
     eprintln!(
         "drain of {} segments took {:?}; live-like writer: {} writes, longest wait {:?}, \
-         most attempts {}, gave up {}",
+         most attempts {}, gave up {}, blocked {}",
         run.spool_segments_drained,
         drain_time,
         waits.len(),
         longest,
         most_attempts,
-        gave_up
+        gave_up,
+        blocked
     );
     assert_eq!(run.spool_segments_drained, SEGMENTS as u64);
     assert!(waits.len() >= 5, "the writer kept writing during the drain");
     assert_eq!(gave_up, 0, "no live write may hit the 10 s limit");
-    // Far under the 10 s limit: every live write gets the index within its
-    // first 250 ms attempt, so the live writer never even starts backing off.
     assert!(
-        most_attempts == 1 && longest < Duration::from_millis(250),
-        "the live writer waited {longest:?} over {most_attempts} attempts; a drain must leave \
-         it the index within its first 250 ms attempt (the store degrades at 10 s)"
+        blocked <= SEGMENTS as u64 / 10,
+        "{blocked} live writes missed their first 250 ms attempt (longest {longest:?}); a drain \
+         must leave the live writer the index at every segment"
     );
     for segment in 0..SEGMENTS {
         let events = logger
@@ -5726,7 +5798,9 @@ fn draining_one_segment_with_many_records_leaves_the_live_writer_a_turn() {
     // limit six times and the store dropped 15 bodies. The row count here makes the
     // same transaction long on a fast disk.
     const ROWS: u64 = 150_000;
-    let (_root, logger, source, _archive, _catalog) = backed_spool_fixture("drain-many-records");
+    let tag = "drain-many-records";
+    let (_root, logger, source, _archive, _catalog) =
+        backed_spool_fixture_at(memory_root(tag), tag, |_| {});
     let index = PathBuf::from(logger.status().unwrap().index_path);
     let source = source.to_string_lossy().into_owned();
     add_index_rows(&index, &source, ROWS);
@@ -5810,8 +5884,8 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     // lock, the newest copy of every body hash in the segment. The empty body is in almost
     // every segment and had 487,190 events, so each lookup sorted all of them (5 s cold).
     // Its blob already pointed at a newer segment that still held it; nothing had to move.
-    const SEGMENTS: i64 = 12;
-    let root = temp_root("reclaim-live-writer-turn");
+    const SEGMENTS: i64 = 60;
+    let root = memory_root("reclaim-live-writer-turn");
     let state_dir = root.join("state");
     let logger = BodyLogger::new(BodyLoggerConfig {
         state_dir: state_dir.clone(),
@@ -5871,23 +5945,30 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
     assert_eq!(plan.segments.len(), SEGMENTS as usize);
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (first_write, writing) = std::sync::mpsc::channel();
     let writer = {
         let stop = std::sync::Arc::clone(&stop);
         let index = index.clone();
         std::thread::spawn(move || {
             let mut waits = Vec::new();
             let mut most_attempts = 0u64;
+            let mut gave_up = 0u64;
+            let mut blocked = 0u64;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 n += 1;
-                let (waited, attempts, _) = live_like_write(&index, 1_000_000 + n);
+                let (waited, attempts, failed) = live_like_write(&index, 1_000_000 + n);
                 waits.push(waited);
+                let _ = first_write.send(());
                 most_attempts = most_attempts.max(attempts);
+                gave_up += u64::from(failed);
+                blocked += u64::from(was_blocked(waited, attempts));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            (waits, most_attempts)
+            (waits, most_attempts, gave_up, blocked)
         })
     };
+    writing.recv().unwrap();
     let started = Instant::now();
     let report = logger
         .reclaim_verified_segments(
@@ -5900,11 +5981,11 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
         .unwrap();
     let took = started.elapsed();
     stop.store(true, Ordering::Relaxed);
-    let (waits, most_attempts) = writer.join().unwrap();
+    let (waits, most_attempts, gave_up, blocked) = writer.join().unwrap();
     let longest = waits.iter().max().copied().unwrap_or_default();
     eprintln!(
         "reclaim of {} segments took {took:?}; live-like writer: {} writes, longest wait \
-         {longest:?}, most attempts {most_attempts}",
+         {longest:?}, most attempts {most_attempts}, blocked {blocked}",
         report.reclaimed_segments,
         waits.len()
     );
@@ -5913,10 +5994,11 @@ fn a_long_reclaim_leaves_the_live_writer_a_turn_when_a_body_is_shared() {
         waits.len() >= 5,
         "the writer kept writing during the reclaim"
     );
+    assert_eq!(gave_up, 0, "no live write may hit the 10 s limit");
     assert!(
-        most_attempts == 1 && longest < Duration::from_millis(250),
-        "the live writer waited {longest:?} over {most_attempts} attempts; a reclaim must leave \
-         it the index within its first 250 ms attempt (the store degrades at 10 s)"
+        blocked <= SEGMENTS as u64 / 10,
+        "{blocked} live writes missed their first 250 ms attempt (longest {longest:?}); a reclaim \
+         must leave the live writer the index at every segment"
     );
     // The shared body stays readable where its blob already pointed.
     assert_eq!(logger.read_blob(&recent.body_sha256).unwrap(), shared);

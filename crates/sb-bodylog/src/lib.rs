@@ -74,6 +74,11 @@ const SQLITE_BUSY_TIMEOUT_MS: u64 = 250;
 /// `sb body reclaim` died mid-run with "database is locked" on a busy host.
 /// Background maintenance can afford to wait its turn for the writer instead.
 const SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Reader busy timeout. In WAL mode a reader waits only while another process
+/// recovers the log or, as the last one to close the index, folds the log back
+/// into it. On a slow disk that takes longer than the hot-path limit, and a
+/// query or a status poll has no request behind it that must not wait.
+const SQLITE_READ_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Longest stretch a maintenance pass (drain, recovery, reclaim, restore) keeps
 /// writing the shared index before it stops for [`MAINTENANCE_WRITER_TURN`].
 const MAINTENANCE_WRITE_BURST: Duration = Duration::from_millis(100);
@@ -438,7 +443,7 @@ struct ActiveSegment {
     storage: &'static str,
     bucket_start_ms: i64,
     last_write_at_unix_ms: i64,
-    lock_file: Arc<fs::File>,
+    lock_file: Arc<LockFile>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1162,7 +1167,7 @@ impl BodyLogger {
 
     pub fn query_events(&self, query: BodyEventQuery) -> Result<Vec<BodyRecord>> {
         let limit = query.limit.clamp(1, 1000) as i64;
-        let conn = open_index_connection(&self.index_path)?;
+        let conn = open_index_connection_for_reading(&self.index_path)?;
         match (
             query.request_id.as_deref(),
             query.capture_stage,
@@ -1218,7 +1223,7 @@ impl BodyLogger {
     /// [`BodyLogger::status`]; the threshold is exposed so tests can exercise
     /// the large-DB path without a multi-hundred-MB fixture.
     pub fn status_with_precise_limit(&self, precise_size_limit_bytes: u64) -> Result<BodyStatus> {
-        let conn = open_index_connection(&self.index_path)?;
+        let conn = open_index_connection_for_reading(&self.index_path)?;
         let db_bytes = fs::metadata(&self.index_path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
@@ -2064,11 +2069,7 @@ impl BodyLogger {
             "ALTER TABLE body_segments ADD COLUMN segment_sha256 TEXT",
         )?;
         set_private_file(&self.index_path)?;
-        for sidecar in [wal_path(&self.index_path), shm_path(&self.index_path)] {
-            if sidecar.exists() {
-                set_private_file(&sidecar)?;
-            }
-        }
+        set_private_sidecars(&self.index_path)?;
         Ok(())
     }
 
@@ -2885,7 +2886,28 @@ fn unlock_file(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-fn try_acquire_segment_lock(segment: &Path) -> Result<Option<fs::File>> {
+/// A lock file that is unlocked when dropped. Closing it is not enough: a child
+/// process that is just starting holds a copy of every open file until it runs
+/// its program, and the lock would stay taken that long.
+#[derive(Debug)]
+struct LockFile(fs::File);
+
+impl std::ops::Deref for LockFile {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // Best effort in Drop; the last close also releases the lock.
+        let _ = unlock_file(&self.0);
+    }
+}
+
+fn try_acquire_segment_lock(segment: &Path) -> Result<Option<LockFile>> {
     let lock_path = segment_lock_path(segment);
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -2908,7 +2930,7 @@ fn try_acquire_segment_lock(segment: &Path) -> Result<Option<fs::File>> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     if try_lock_file(&file)? {
-        Ok(Some(file))
+        Ok(Some(LockFile(file)))
     } else {
         Ok(None)
     }
@@ -3207,6 +3229,18 @@ fn set_private_file(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+    Ok(())
+}
+
+/// SQLite removes both files when the last other connection closes, at any moment
+/// between two steps here. A file that is gone needs no permissions.
+fn set_private_sidecars(index_path: &Path) -> Result<()> {
+    for sidecar in [wal_path(index_path), shm_path(index_path)] {
+        match set_private_file(&sidecar) {
+            Err(error) if error.io_kind == Some(std::io::ErrorKind::NotFound) => {}
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -3692,17 +3726,18 @@ fn open_index_connection_for_maintenance(path: &Path) -> Result<Connection> {
     open_index_connection_with_busy_timeout(path, SQLITE_MAINTENANCE_BUSY_TIMEOUT_MS)
 }
 
+/// Index connection for queries and status: see [`SQLITE_READ_BUSY_TIMEOUT_MS`].
+fn open_index_connection_for_reading(path: &Path) -> Result<Connection> {
+    open_index_connection_with_busy_timeout(path, SQLITE_READ_BUSY_TIMEOUT_MS)
+}
+
 fn open_index_connection_with_busy_timeout(
     path: &Path,
     busy_timeout_ms: u64,
 ) -> Result<Connection> {
     let conn = Connection::open(path)?;
     set_private_file(path)?;
-    for sidecar in [wal_path(path), shm_path(path)] {
-        if sidecar.exists() {
-            set_private_file(&sidecar)?;
-        }
-    }
+    set_private_sidecars(path)?;
     conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
     Ok(conn)
 }
@@ -3929,6 +3964,36 @@ fn month_from_number(month: u8) -> Option<Month> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_index_opens_while_another_connection_removes_its_sidecar_files() {
+        let root = std::env::temp_dir().join(format!(
+            "sb-sidecar-removal-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let index = root.join("index.sqlite");
+        Connection::open(&index).unwrap();
+        let sidecar = wal_path(&index);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    fs::write(&sidecar, b"").unwrap();
+                    fs::remove_file(&sidecar).unwrap();
+                }
+            });
+            let failed = (0..20_000)
+                .filter_map(|_| open_index_connection(&index).err())
+                .map(|error| error.to_string())
+                .next();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn capture_preparation_leaves_the_index_available_to_an_independent_writer() {

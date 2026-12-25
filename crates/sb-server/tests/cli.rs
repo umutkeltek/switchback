@@ -1,3 +1,6 @@
+#[path = "support/free_port.rs"]
+mod free_port;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1243,13 +1246,6 @@ impl Drop for ServeChild {
     }
 }
 
-fn free_bind_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr.to_string()
-}
-
 fn wait_for_health(base: &str) {
     let started = std::time::Instant::now();
     loop {
@@ -1844,7 +1840,7 @@ fn eval_published_snapshot_activation_is_startup_and_reload_bounded() {
     let dir = temp_dir("eval-activation");
     let store_path = dir.join("eval.sqlite");
     let config_path = dir.join("switchback.yaml");
-    let bind = free_bind_addr();
+    let bind = format!("127.0.0.1:{}", free_port::free_port());
     fs::write(
         &config_path,
         eval_activation_config(&bind, store_path.as_path()),

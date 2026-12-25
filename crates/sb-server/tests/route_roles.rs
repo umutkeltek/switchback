@@ -452,12 +452,10 @@ async fn writes_are_checked_before_anything_is_written() {
 async fn a_failed_check_writes_nothing() {
     let (one, _) = spawn_engine("one").await;
     // `two` points at a port nothing listens on.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    // The system never hands out port 1, so no other test can answer there.
+    let closed = "http://127.0.0.1:1";
     let (cfg_path, db) = temp_paths("check");
-    std::fs::write(&cfg_path, config(&one, &closed, "one/m")).unwrap();
+    std::fs::write(&cfg_path, config(&one, closed, "one/m")).unwrap();
     let gw = spawn_gateway(&cfg_path, &db).await;
     let (status, body) = send(
         &gw,
@@ -620,12 +618,10 @@ async fn setup_plans_and_partially_applies_with_lock_protection_and_cas_undo() {
 #[tokio::test]
 async fn setup_failed_model_check_restores_even_a_newly_locked_document() {
     let (one, _) = spawn_engine("one").await;
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    // The system never hands out port 1, so no other test can answer there.
+    let closed = "http://127.0.0.1:1";
     let (config_path, db) = temp_paths("setup-check");
-    std::fs::write(&config_path, config(&one, &closed, "one/m")).unwrap();
+    std::fs::write(&config_path, config(&one, closed, "one/m")).unwrap();
     let gw = spawn_gateway(&config_path, &db).await;
     let (status, report) = send(
         &gw,

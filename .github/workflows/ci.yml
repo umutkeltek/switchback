@@ -10,55 +10,162 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
+# The jobs run side by side; the answer time is the slowest one. Default-feature
+# jobs pull no heavyweight optional deps (wasmtime / opentelemetry stay behind
+# features). The advisory feed is not asked here: see scheduled.yml.
+# A newer push to a pull request replaces its older run. Runs on main all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  # Default-feature gate: format, lints, tests, release build. Fast — pulls no
-  # heavyweight optional deps (wasmtime / opentelemetry stay behind features).
-  check:
-    name: fmt + clippy + test
+  lint:
+    name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
       # Shell fixtures use ripgrep to inspect the native adapter call log.
-      - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config zsh ripgrep
-      - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/system-packages
         with:
-          bun-version: 1.3.9
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - name: Install the pinned Rust toolchain
+        run: rustup set profile minimal && rustup toolchain install
+      # Only main fills the caches (10 GB per repository); pull requests read them.
       - uses: Swatinem/rust-cache@v2
-
+        with:
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format
         run: cargo fmt --all --check
-
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets
 
+  # The four parts together are `cargo test --workspace`.
+  test:
+    name: test (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: libraries
+            run: cargo test --workspace --exclude sb-server --features sb-store/eval
+          - part: server
+            run: cargo test -p sb-server --lib --bins && cargo test -p sb-server --doc
+          - part: server-integration a-m
+            run: cargo test -p sb-server --test '[a-m]*'
+          - part: server-integration n-z
+            run: cargo test -p sb-server --test '[!a-m]*'
+    env:
+      # Line numbers in a backtrace, without the rest of the debug data: 60 test
+      # programs link much sooner.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Install the pinned Rust toolchain
+        run: rustup set profile minimal && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The server switches on features of the libraries. Without the server in
+      # the build, a feature nobody names here would take its tests with it.
+      - name: Libraries are tested with the features the server uses
+        if: matrix.part == 'libraries'
+        run: |
+          features() {
+            cargo tree --color never --locked "$@" -e normal,build,dev --prefix none -f '{p} [{f}]' \
+              | grep '^sb-' | grep -v '^sb-server ' | sed 's/ (\*)$//' | sort -u
+          }
+          features --workspace > "$RUNNER_TEMP/all"
+          features --workspace --exclude sb-server --features sb-store/eval > "$RUNNER_TEMP/libraries"
+          test -s "$RUNNER_TEMP/all"
+          diff "$RUNNER_TEMP/all" "$RUNNER_TEMP/libraries"
       - name: Test
-        run: cargo test --workspace
+        run: ${{ matrix.run }}
 
-      - name: Shell CLI tests
-        run: for test in cli/tests/*.zsh; do zsh "$test"; done
-      - name: Native Claude installer and recovery
-        run: python3 -B cli/tests/sb_native_claude_versions.py
-      - name: sb ai against a fake gateway
-        run: python3 -B cli/tests/sb_ai.py
-      - name: sb ai fit against a fake model index
-        run: python3 -B cli/tests/sb_ai_fit.py
-      - name: sb ai check, set and load checks against a fake engine
-        run: python3 -B cli/tests/sb_ai_check.py
-      - name: sb ai eval against a fake gateway
-        run: python3 -B cli/tests/sb_ai_eval.py
-      - name: sb ai tune against a fake engine
-        run: python3 -B cli/tests/sb_ai_optimize.py
+  cli:
+    name: cli (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # sb_lane_doctor.zsh needs the engine: see the native job.
+          - part: shell
+            run: |
+              for test in cli/tests/*.zsh; do
+                if [ "$test" != cli/tests/sb_lane_doctor.zsh ]; then zsh "$test"; fi
+              done
+          - part: ai
+            run: |
+              python3 -B cli/tests/sb_native_claude_versions.py
+              python3 -B cli/tests/sb_ai.py
+              python3 -B cli/tests/sb_ai_fit.py
+          - part: ai-check
+            run: |
+              python3 -B cli/tests/sb_ai_check.py
+              python3 -B cli/tests/sb_ai_eval.py
+    steps:
+      - uses: actions/checkout@v4
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Test
+        run: ${{ matrix.run }}
 
+  # sb ai tune against a fake engine: every measured run takes real seconds, so
+  # the file is split over runners (cli/tests/run_shard.py).
+  tune:
+    name: sb ai tune (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - name: Test
+        run: python3 -B cli/tests/run_shard.py sb_ai_optimize ${{ matrix.part }} ${{ strategy.job-total }}
+
+  native:
+    name: native accounts + example config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - name: Install the pinned Rust toolchain
+        run: rustup set profile minimal && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native account and usage integration
         run: |
           cargo build -p sb-server --bin switchback
@@ -66,10 +173,7 @@ jobs:
           for test in sb_native_accounts sb_account_usage sb_usage_refresh sb_native_account_platform sb_native_account_mirror sb_native_account_session; do
             python3 -B "cli/tests/$test.py"
           done
-
-      - name: Release build
-        run: cargo build --workspace --release
-
+          zsh cli/tests/sb_lane_doctor.zsh
       - name: Example config validates
         env:
           OPENROUTER_API_KEY: ci-placeholder
@@ -80,37 +184,57 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ci-placeholder
         run: cargo run -q -p sb-server -- config validate --config config/switchback.example.yaml
 
-  # Optional features compile (heavyweight deps): the sandboxed Wasm plugin tier
-  # and the OpenTelemetry export. Separate job so the main gate stays fast.
-  features:
-    name: optional features build
+  release-build:
+    name: release build
     runs-on: ubuntu-latest
+    # This job proves that the release profile compiles and links, thin LTO
+    # included. Nothing runs the result, so it is not optimized: that took four
+    # to six minutes without a cache. release.yml builds the shipped binaries
+    # with the profile as it is.
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
     steps:
       - uses: actions/checkout@v4
-      # `Server with wasm + otel` builds sb-server, which links keyring/libdbus-1.
-      - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Wasm plugin tier
-        run: cargo test -p sb-plugin --features wasm
-      - name: Server with wasm + otel
-        run: cargo build -p sb-server --features wasm,otel
-
-  # Dependency vulnerability audit. Advisory only (continue-on-error) so a
-  # transitive advisory we can't immediately fix surfaces without blocking merges.
-  audit:
-    name: cargo audit
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    # rustsec/audit-check posts a check run + opens issues for new advisories;
-    # the default read-only GITHUB_TOKEN can't, hence "Resource not accessible".
-    permissions:
-      contents: read
-      checks: write
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - name: Install the pinned Rust toolchain
+        run: rustup set profile minimal && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Release build
+        run: cargo build --workspace --release
+
+  # Optional features (heavyweight deps): the sandboxed Wasm plugin tier and the
+  # OpenTelemetry export.
+  features:
+    name: optional features (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: wasm-plugins
+            run: cargo test -p sb-plugin --features wasm
+          - part: server
+            run: cargo build -p sb-server --features wasm,otel
+    steps:
+      - uses: actions/checkout@v4
+      # keyring (the vault's OS-keychain backend) links libdbus-1 on Linux.
+      # Shell fixtures use ripgrep to inspect the native adapter call log.
+      - uses: ./.github/actions/system-packages
+        with:
+          packages: libdbus-1-dev pkg-config zsh ripgrep
+      - name: Install the pinned Rust toolchain
+        run: rustup set profile minimal && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: features-${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build or test
+        run: ${{ matrix.run }}

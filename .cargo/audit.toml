@@ -1,4 +1,4 @@
-# cargo-audit configuration (read by `cargo audit` and the CI audit job).
+# cargo-audit configuration (read by `cargo audit` and the scheduled audit job).
 # Keep `ignore` in step with `[advisories] ignore` in deny.toml.
 
 [advisories]

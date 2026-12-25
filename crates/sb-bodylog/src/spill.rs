@@ -118,7 +118,7 @@ pub struct CaptureSpill {
 struct SpillDescriptor {
     directory: PathBuf,
     intent: Intent,
-    _lease: fs::File,
+    _lease: LockFile,
 }
 
 #[derive(Debug)]
@@ -307,7 +307,7 @@ impl CaptureSpill {
             body_capacity: Some(INITIAL_BODY_CAPACITY),
         };
         let seed = input_bytes(&intent)?;
-        let quota = owned_file(&root.join("resource.lock"), true)?;
+        let quota = LockFile(owned_file(&root.join("resource.lock"), true)?);
         if !admission_lock(&quota, LOCK_WAIT)? {
             return Err(BodyLogError::new(RESOURCE_BUSY));
         }
@@ -322,7 +322,7 @@ impl CaptureSpill {
         let directory = root.join(&intent.event_id);
         fs::create_dir(&directory)?;
         ensure_private_directory(&directory)?;
-        let lease = owned_file(&directory.join("active.lock"), true)?;
+        let lease = LockFile(owned_file(&directory.join("active.lock"), true)?);
         if !try_lock_file(&lease)? {
             return Err(BodyLogError::new("new capture spill lease is unavailable"));
         }
@@ -363,7 +363,7 @@ impl CaptureSpill {
             .directory
             .parent()
             .ok_or_else(|| BodyLogError::new("missing spill parent"))?;
-        let quota = owned_file(&root.join("resource.lock"), false)?;
+        let quota = LockFile(owned_file(&root.join("resource.lock"), false)?);
         if !admission_lock(&quota, LOCK_WAIT)? {
             return Err(BodyLogError::new(RESOURCE_BUSY));
         }
@@ -520,13 +520,16 @@ impl ReadyCapture {
     }
 
     fn open(directory: &Path, logger: &BodyLogger) -> Result<Option<Self>> {
-        let quota = owned_file(&logger.capture_spill_root().join("resource.lock"), false)?;
+        let quota = LockFile(owned_file(
+            &logger.capture_spill_root().join("resource.lock"),
+            false,
+        )?);
         if !try_lock_file(&quota)? {
             return Ok(None);
         }
         // Admission and cleanup also hold the resource lock. It is now safe to
         // recreate a missing lease left by an interrupted committed cleanup.
-        let lease = owned_file(&directory.join("active.lock"), true)?;
+        let lease = LockFile(owned_file(&directory.join("active.lock"), true)?);
         if !try_lock_file(&lease)? {
             return Ok(None);
         }
@@ -839,7 +842,10 @@ impl ReadyCapture {
         if !self.descriptor.directory.try_exists()? {
             return Ok(());
         }
-        let quota = owned_file(&logger.capture_spill_root().join("resource.lock"), false)?;
+        let quota = LockFile(owned_file(
+            &logger.capture_spill_root().join("resource.lock"),
+            false,
+        )?);
         // Wait like admission does. Giving up at once let a burst of
         // admissions keep committed captures charged against the quota.
         if !admission_lock(&quota, LOCK_WAIT)? {
@@ -1300,6 +1306,26 @@ mod tests {
             fs::remove_dir_all(root).unwrap();
         }
     }
+    /// A child process that is just starting holds a copy of every open file.
+    #[test]
+    fn a_dropped_capture_is_free_while_a_starting_child_still_holds_its_files() {
+        let root = std::env::temp_dir().join(format!(
+            "sb-spill-inherited-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let logger = BodyLogger::new(crash_config(&root)).unwrap();
+        let mut spill = logger.begin_capture_spill(seed()).unwrap();
+        spill.write_all(b"inherited lease").unwrap();
+        let ready = spill.finish(seed()).unwrap();
+        let inherited = ready.descriptor._lease.try_clone().unwrap();
+        assert_eq!(logger.recover_capture_spills().unwrap(), 0);
+        drop(ready);
+        assert_eq!(logger.recover_capture_spills().unwrap(), 1);
+        drop(inherited);
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn committed_cleanup_recovers_after_metadata_and_lease_unlinks() {
         for empty in [false, true] {
@@ -1498,7 +1524,7 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("resource.lock");
-        let peer = owned_file(&path, true).unwrap();
+        let peer = LockFile(owned_file(&path, true).unwrap());
         assert!(try_lock_file(&peer).unwrap());
         let contender = owned_file(&path, false).unwrap();
         assert!(!admission_lock(&contender, std::time::Duration::ZERO).unwrap());
