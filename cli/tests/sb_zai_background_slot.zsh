@@ -1,6 +1,5 @@
 #!/bin/zsh
-# The z.ai start rule: SB_ZAI_SLOTS workers (default 2) on the z.ai key at a time, and none once the 5-hour window is
-# half used. Background runs (claude -p, codex exec) queue; every other start is refused at once.
+# The z.ai start rule covers both quotas and shared slots. Background runs queue.
 set -uo pipefail
 
 ROOT="${0:A:h:h}"
@@ -21,15 +20,17 @@ export SB_LAUNCH_PROFILES="${SWITCHBACK_RUNTIME_ROOT}/config/launch-profiles.jso
 export SB_SOURCE_ONLY=1
 unset SB_ZAI_BG_GATE SB_ZAI_BG_WAIT SB_ZAI_BG_LOCK SB_ZAI_MAX_USED_PCT SB_INVOKE_MODEL
 export SB_ZAI_SLOTS=1   # cases 1 to 10; case 11 tests the default of two
-export SB_ZAI_LIMITS_CMD="${TEST_ROOT}/meter" FAKE_USED=10
+export SB_ZAI_LIMITS_CMD="${TEST_ROOT}/meter" FAKE_USED=10 FAKE_WEEK=10
+unset FAKE_WEEK_STATE
 mkdir -p "$SB_STATE" "$SB_LANES"
 print -r -- '{}' > "${SWITCHBACK_RUNTIME_ROOT}/manifest.json"
 print -r -- 'SB_LANE_NAME="zai"' > "${SB_LANES}/zai.env"
 print -r -- 'SB_LANE_NAME="other"' > "${SB_LANES}/other.env"
 cat > "$SB_ZAI_LIMITS_CMD" <<'METER'
 #!/bin/zsh
+[[ "$FAKE_USED" == broken ]] && exit 1
 [[ "$FAKE_USED" == unreadable ]] && { print '{"accounts":[{"windows":[]}]}'; exit 0; }
-print -r -- '{"accounts":[{"windows":[{"name":"tokens_300m","state":"fresh","used_percent":'$FAKE_USED',"resets_at":"2026-12-23T05:23:22.000Z"}]}]}'
+print -r -- '{"accounts":[{"windows":[{"name":"tokens_300m","state":"fresh","used_percent":'$FAKE_USED',"resets_at":"2026-12-23T05:23:22.000Z"},{"name":"tokens_10080m","state":"'${FAKE_WEEK_STATE:-fresh}'","used_percent":'$FAKE_WEEK',"resets_at":"2026-12-30T20:19:59.983Z"}]}]}'
 METER
 chmod +x "$SB_ZAI_LIMITS_CMD"
 zmodload zsh/datetime
@@ -91,7 +92,7 @@ zsh -c "zmodload zsh/system; zsystem flock -t 0 '$LOCK'" 2>/dev/null \
 
 # 4. A second background run waits; past its wait it exits 75 with a plain message.
 out="$( SB_ZAI_BG_WAIT=1 zsh -c "source '$SB'; _zai_background_slot codex exec x; print ran" 2>&1 )"; rc=$?
-[[ $rc == 75 && "$out" == *"giving up (exit 75)"* && "$out" != *ran* ]] \
+[[ $rc == 75 && "$out" == *"no slot opened"* && "$out" != *ran* ]] \
   && ok "second background run exits 75 after its wait" || fail "second run: rc=$rc out=$out"
 
 # 5. Any other start is refused at once while a worker runs; the off switch lets it through.
@@ -100,7 +101,7 @@ T3_START=(claude --output-format stream-json --verbose --input-format stream-jso
 holder_start 20
 t0=$SECONDS
 out="$(start "${T3_START[@]}")"; rc=$?
-[[ $rc == 75 && "$out" == *"slots are taken (running: process "<->")"*"Next good time"* && "$out" != *ran && $(( SECONDS - t0 )) -le 8 ]] \
+[[ $rc == 75 && "$out" == *"slots are taken (running: process "<->")"*"use another account." && "$out" != *ran && $(( SECONDS - t0 )) -le 8 ]] \
   && ok "second worker is refused at once" || fail "second worker: rc=$rc out=$out"
 out="$(start "${T3_START[@]}" --resume abc)"; rc=$?
 [[ $rc == 75 && "$out" == *"slots are taken"* ]] && ok "a resumed chat is refused too while another runs" || fail "resume while held: rc=$rc out=$out"
@@ -133,7 +134,7 @@ export FAKE_USED=49
 export FAKE_USED=50
 for args in "claude" "claude -p x" "codex exec x"; do
   out="$(start ${=args})"; rc=$?
-  [[ $rc == 75 && "$out" == *"50% used"*"Next good time: 2026-12-23 "*"(05:23Z)"* && "$out" != *ran ]] \
+  [[ $rc == 75 && "$out" == *"50% used"*"2026-12-23 05:24Z"* && "$out" != *ran ]] \
     && ok "50% used refuses: $args" || fail "50%: $args rc=$rc out=$out"
 done
 [[ "$(start claude --resume abc)" == ran ]] && ok "50% used lets a resumed chat go on" || fail "resume at 50%"
@@ -144,15 +145,35 @@ out="$(start claude --resume abc)"; rc=$?
 frames=$'{"type":"control_request","request_id":"r1","request":{"subtype":"initialize"}}\n{"type":"control_request","request_id":"r2","request":{"subtype":"mcp_set_servers","servers":{}}}\n{"type":"user","uuid":"u1","message":{"role":"user","content":"hi"}}'
 out="$(print -r -- "$frames" | zsh -c "source '$SB'; _zai_background_slot claude --input-format stream-json --session-id s1; print ran" 2>/dev/null)"; rc=$?
 [[ $rc == 75 ]] && print -r -- "$out" | jq -se 'length == 3 and .[0].response.request_id == "r1" and .[1].response.response.errors == {}
-    and .[2].is_error and .[2].session_id == "s1" and (.[2].result | test("^API Error: z.ai start refused: .*100% used.*Next good time"))' >/dev/null \
+    and .[2].is_error and .[2].session_id == "s1" and (.[2].result | test("^API Error: z.ai start refused: .*100% used.*05:24Z"))' >/dev/null \
   && ok "a stream-json caller reads the reason as its result" || fail "stream refusal: rc=$rc out=$out"
 export FAKE_USED=unreadable
 out="$(start claude)"; rc=$?
 [[ $rc == 0 && "$out" == *"could not be read"*ran ]] && ok "unreadable usage lets one worker through and says so" || fail "unreadable: rc=$rc out=$out"
 export FAKE_USED=10
 
+out="$(FAKE_USED=broken start claude)"; rc=$?
+[[ $rc == 0 && "$out" == *"could not be read"*ran ]] && ok "failed meter warns and starts" || fail "meter failed: $out"
+out="$(FAKE_USED=1 FAKE_WEEK=93 start "${T3_START[@]}")"; rc=$?
+[[ $rc == 75 && "$out" == *"week is 93% used"*"under 90%"*"2026-12-30 20:20Z"* && "$out" != *ran ]] \
+  && ok "a quiet window cannot hide the nearly full week" || fail "week: rc=$rc out=$out"
+out="$(FAKE_WEEK=90 start codex exec x)"; rc=$?
+[[ $rc == 75 && "$out" == *"week is 90% used"* ]] && ok "weekly boundary includes background runs" || fail "90%: $out"
+[[ "$(FAKE_USED=49 FAKE_WEEK=89.9 start claude)" == ran ]] && ok "a normal start below both limits" || fail "normal start"
+[[ "$(FAKE_WEEK=99 start claude --resume abc)" == ran ]] && ok "a resume can finish below the weekly cap" || fail "weekly resume"
+out="$(FAKE_WEEK=100 start claude --resume abc)"; rc=$?
+[[ $rc == 75 && "$out" == *"week is 100% used"* ]] && ok "a full week stops a resume" || fail "weekly cap: $out"
+out="$(FAKE_USED=null FAKE_WEEK=93 start claude)"; rc=$?
+[[ $rc == 75 && "$out" == *"week is 93% used"* ]] && ok "missing five-hour use cannot mask the week" || fail "partial week: $out"
+out="$(FAKE_USED=55 FAKE_WEEK='"bad"' start claude)"; rc=$?
+[[ $rc == 75 && "$out" == *"55% used"* ]] && ok "bad week cannot mask the window" || fail "partial window: $out"
+out="$(FAKE_WEEK_STATE=stale FAKE_WEEK=100 start claude)"; rc=$?
+[[ $rc == 0 && "$out" == *"could not be read"*ran ]] && ok "stale week stays unknown" || fail "stale week: $out"
+
 # 9. `sb zai-slot hold`: holds while its input is open, for a server that carries many chats.
 hold() { zsh -c "source '$SB'; sb_zai_slot hold" 2>&1; }
+out="$(FAKE_WEEK=100 FAKE_USED=0 hold </dev/null)"; rc=$?
+[[ $rc == 75 && "$out" == *"week is 100% used"* && "$out" != *"ok"* ]] && ok "slot hold returns the weekly refusal" || fail "weekly hold: $out"
 ( sleep 6 | hold > "${TEST_ROOT}/hold.out" ) & sleep 2
 [[ "$(<"${TEST_ROOT}/hold.out")" == ok ]] && ok "zai-slot hold answers ok" || fail "hold: $(<"${TEST_ROOT}/hold.out")"
 FAKE_USED=10 SB_ZAI_BG_WAIT=0 zsh -c "source '$SB'; _zai_background_slot claude -p x" >/dev/null 2>&1; rc=$?
@@ -177,13 +198,23 @@ unset SB_ZAI_SLOTS
 worker() { zsh -c "source '$SB'; _zai_background_slot claude -p x && exec sleep \$1" w "$1" >/dev/null 2>&1 & }
 taken() { local n=0 f; for f in "$LOCK" "$LOCK".*(N); do [[ -n "$(_zai_slot_holder "$f")" ]] && (( n++ )); done; print $n; }
 until_taken() { local i; for i in {1..100}; do [[ "$(taken)" == "$1" ]] && return 0; sleep 0.1; done; return 1; }
-worker 60; W1=$!; until_taken 1; worker 60; W2=$!
+worker 60; W1=$!; until_taken 1
+for pct in 20 49 50; do
+  out="$(FAKE_USED=$pct start "${T3_START[@]}")"; rc=$?
+  [[ $rc == 75 && "$out" == *"another worker"*"5-hour window is ${pct}% used"*"under 20%"* && "$out" != *ran ]] \
+    && ok "second worker refused at $pct%" || fail "concurrent $pct%: rc=$rc out=$out"
+done
+out="$(SB_ZAI_MAX_USED_PCT=15 FAKE_USED=16 start claude)"; rc=$?
+[[ $rc == 75 && "$out" == *"under 15%"* ]] && ok "a stricter local limit still wins" || fail "override: $out"
+[[ "$(FAKE_USED=19.9 start claude)" == ran ]] && ok "a second worker starts below 20%" || fail "second worker at 19.9%"
+[[ "$(FAKE_USED=49 start claude --resume abc)" == ran ]] && ok "a second worker can resume" || fail "second resume"
+worker 60; W2=$!
 until_taken 2 && ok "two workers run at once" || fail "two workers: $(taken) slots taken"
 out="$(start "${T3_START[@]}")"; rc=$?
-[[ $rc == 75 && "$out" == *"all 2 z.ai slots are taken (running: process "<->", "<->")"* && "$out" != *ran ]] \
+[[ $rc == 75 && "$out" == *"all 2 z.ai slots are taken (running: process "<->", "<->")"*"use another account." && "$out" != *ran ]] \
   && ok "a third worker is refused and names both" || fail "third worker: rc=$rc out=$out"
 out="$( SB_ZAI_BG_WAIT=1 start claude -p x )"; rc=$?
-[[ $rc == 75 && "$out" == *"giving up (exit 75)"* ]] && ok "a third background run waits" || fail "third background: rc=$rc out=$out"
+[[ $rc == 75 && "$out" == *"no slot opened"* ]] && ok "a third background run waits" || fail "third background: rc=$rc out=$out"
 out="$( SB_ZAI_BG_WAIT=0 start codex exec x )"; rc=$?
 [[ $rc == 75 ]] && ok "codex shares the same two slots" || fail "third codex: rc=$rc out=$out"
 [[ "$( SB_ZAI_SLOTS=3 start claude )" == ran ]] && ok "SB_ZAI_SLOTS=3 opens a third" || fail "three slots"
@@ -198,11 +229,13 @@ kill -9 $W3; wait $W3 2>/dev/null
 
 # An older sb waits only for the first file. It and new starts together stay at two.
 zsh -c "zmodload zsh/system; zsystem flock -e '$LOCK'; exec sleep 60" & OLD=$!; until_taken 1
+out="$(FAKE_USED=25 start claude)"; rc=$?
+[[ $rc == 75 && "$out" == *"under 20%"* ]] && ok "the original lock counts even when the other file is free" || fail "old holder: $out"
 worker 60; W1=$!; until_taken 2
-[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"giving up"* ]] && ok "an older worker counts as one of the two" || fail "old and new together passed two"
+[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"no slot opened"* ]] && ok "an older worker counts as one of the two" || fail "old and new together passed two"
 zsh -c "zmodload zsh/system; zsystem flock -e -t 40 -i 0.2 '$LOCK' && exec sleep 60" & WAITER=$!
 kill -9 $OLD; wait $OLD 2>/dev/null; until_taken 2
-[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"giving up"* ]] && ok "an older waiter that moves up counts too" || fail "older waiter was not counted"
+[[ "$( SB_ZAI_BG_WAIT=0 start claude -p x )" == *"no slot opened"* ]] && ok "an older waiter that moves up counts too" || fail "older waiter was not counted"
 kill -9 $W1 $WAITER; wait $W1 $WAITER 2>/dev/null
 
 # Many starts at the same instant: exactly two get in, every round.
