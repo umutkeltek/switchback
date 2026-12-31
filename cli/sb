@@ -4457,15 +4457,15 @@ EOF
 # plan passed 4 requests at once and refused the 5th (measured 2026-12-03). So SB_ZAI_SLOTS
 # workers (default 2) run at a time, whatever starts them (claude-zai, claude-zai-full,
 # codex-zai, the -direct variants, or a T3 chat, which starts the same launchers), and a new
-# one starts only while the 5-hour window has room.
+# one starts only while the 5-hour window and week have room.
 #
 #   background run (claude -p; codex exec/review): stands in line for the slot, bounded by
 #     SB_ZAI_BG_WAIT seconds (default 3600), then exit 75 (EX_TEMPFAIL). The caller's own
 #     timeout is the real bound.
 #   any other run (T3, a terminal): refused at once with exit 75 while every slot is taken.
-#   both: refused when the 5-hour window is SB_ZAI_MAX_USED_PCT (default 50) or more used. A
-#     resumed chat is work already begun, so only a fully used window refuses it. A usage
-#     reading that fails never blocks: the run goes on and says so.
+#   both: below 90% weekly and SB_ZAI_MAX_USED_PCT (default 50) for five hours, below
+#     20% for five hours when sharing. Only a full window blocks a resumed chat.
+#     An unreadable limit never blocks a start or hides the other limit.
 #
 # Runs that start no worker (version, help, mcp, T3's capability probe) skip all of it. A Codex
 # app-server serves many chats from one process and T3 starts one just to look, so it is not
@@ -4529,21 +4529,19 @@ _zai_start_kind() {
   print worker
 }
 
-# "PERCENT|RESET_EPOCH" of the 5-hour window, or nothing when it cannot be read now.
-_zai_window() {
+# Five-hour use, reset, weekly use, reset. An unknown field stays empty.
+_zai_windows() {
   local json; local -a bound=()
   _have timeout && bound=(timeout 15)
   json="$("${bound[@]}" "${SB_ZAI_LIMITS_CMD:-$SB_CLI_PATH}" limits --json --provider zai --refresh 2>/dev/null </dev/null)" || return 0
-  print -r -- "$json" | jq -r '[.accounts[]?.windows[]? | select(.name == "tokens_300m" and .state == "fresh" and .used_percent != null)][0]
-    | select(. != null) | "\(.used_percent | floor)|\((.resets_at // "") | sub("\\.[0-9]+";"") | (try fromdateiso8601 catch 0))"' 2>/dev/null
-}
-
-_zai_clock() {
-  zmodload zsh/datetime 2>/dev/null
-  local here utc
-  strftime -s here '%Y-%m-%d %H:%M %Z' "$1"
-  utc="$(TZ=UTC zsh -fc 'zmodload zsh/datetime; strftime "%H:%MZ" $1' _ "$1")"
-  print -r -- "${here} (${utc})"
+  print -r -- "$json" | jq -r '
+    def window($name):
+      [.accounts[]? | objects | .windows[]? | objects | select(.name == $name and .state == "fresh" and
+        (.used_percent | type == "number") and .used_percent >= 0)][0]
+      | [(.used_percent | if . == null then "" else floor end),
+         (try (.resets_at | sub("\\.[0-9]+";"") | fromdateiso8601
+               | (. + 59) / 60 | floor * 60 | strftime("%Y-%m-%d %H:%MZ")) catch "")];
+    (window("tokens_300m") + window("tokens_10080m")) | join("|")' 2>/dev/null
 }
 
 # "PID|outside" or "PID|inside" (this run was started by the holder); nothing when free.
@@ -4613,7 +4611,7 @@ _zai_background_slot() {
 _zai_try_slots() {
   local lock
   for lock in "$@"; do
-    zsystem flock -e -t 0 "$lock" 2>/dev/null && return 0
+    zsystem flock -e -t 0 "$lock" 2>/dev/null && { acquired="$lock"; return 0; }
   done
   return 1
 }
@@ -4627,7 +4625,7 @@ _zai_wait_slots() {
 }
 
 _zai_take_slot() {
-  local kind="$1" holder n slots="${SB_ZAI_SLOTS:-2}" ceiling="${SB_ZAI_MAX_USED_PCT:-50}"
+  local kind="$1" holder n acquired="" slots="${SB_ZAI_SLOTS:-2}" ceiling="${SB_ZAI_MAX_USED_PCT:-50}"
   local lock="${SB_ZAI_BG_LOCK:-${SB_STATE}/zai-background.lock}"
   local limit="${SB_ZAI_BG_WAIT:-3600}" started=$SECONDS
   local -a locks=() holders=()
@@ -4649,26 +4647,36 @@ _zai_take_slot() {
     if [[ "$kind" == background ]]; then
       print -r -- "sb: all ${slots} z.ai slots are taken (the z.ai plan allows few requests at once); waiting in line, at most ${limit}s or until your own timeout..." >&2
       if ! _zai_wait_slots "$limit" "${locks[@]}"; then
-        print -r -- "sb: waited ${limit}s for a z.ai background slot; giving up (exit 75). Try later or use another lane." >&2
-        exit 75
+        _zai_refuse "z.ai start refused: no slot opened in ${limit}s, so use another account."
       fi
       print -r -- "sb: got a z.ai background slot after $(( SECONDS - started ))s." >&2
     elif ! _zai_wait_slots 3 "${locks[@]}"; then
-      _zai_refuse "z.ai start refused: all ${slots} z.ai slots are taken (running: process ${(j:, :)holders}). Next good time: when one of them ends; try again in about 10 minutes, or use another model now."
+      _zai_refuse "z.ai start refused: all ${slots} z.ai slots are taken (running: process ${(j:, :)holders}), so use another account."
     fi
   fi
 
-  local window used reset next
-  window="$(_zai_window)"
-  used="${window%%|*}" reset="${window##*|}"
-  if [[ ! "$used" == <-> ]]; then
-    print -r -- "sb: z.ai usage could not be read; this one worker starts anyway." >&2
+  local used reset week week_reset weekly=90 sharing="" period="5-hour window"
+  IFS='|' read -r used reset week week_reset <<< "$(_zai_windows)"
+  if [[ "$kind" == resume ]]; then
+    ceiling=100 weekly=100
+  elif [[ "$used" == <20-> && -n "$acquired" ]] && (( ceiling > 20 )); then
+    for n in "${locks[@]}"; do
+      [[ "$n" == "$acquired" ]] && continue
+      if [[ -n "$(_zai_slot_holder "$n")" ]]; then
+        ceiling=20 sharing="another worker is running and "
+        break
+      fi
+    done
+  fi
+  if [[ "$week" == <-> ]] && (( week >= weekly )); then
+    period=week used="$week" reset="$week_reset" ceiling=$weekly sharing=""
+  elif [[ "$used" != <-> ]] || (( used < ceiling )); then
+    if [[ "$used" != <-> || "$week" != <-> ]]; then
+      print -r -- "sb: some z.ai usage could not be read; this one worker starts anyway." >&2
+    fi
     return 0
   fi
-  [[ "$kind" == resume ]] && ceiling=100
-  (( used < ceiling )) && return 0
-  [[ "$reset" == <1-> ]] && next="$(_zai_clock "$reset"), when the window resets" || next="after the 5-hour window resets (see: sb limits --provider zai)"
-  _zai_refuse "z.ai start refused: the 5-hour window is ${used}% used and a start needs it under ${ceiling}%. Next good time: ${next}. Use another model until then."
+  _zai_refuse "z.ai start refused: ${sharing}the ${period} is ${used}% used (needs under ${ceiling}%${reset:+, resets at $reset}), so use another account."
 }
 
 # `sb zai-slot hold [--resume]`: for a server that carries many chats. Prints "ok" and holds the

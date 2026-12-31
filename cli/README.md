@@ -497,9 +497,11 @@ sb codex  --provider zai [args]    # Codex → engine (Responses→Chat) → pro
 run (Claude with `-p`/`--print`, Codex `exec`/`e`/`review`) waits in line up to
 `SB_ZAI_BG_WAIT` seconds (default 3600; a caller's own timeout ends it sooner), then exits
 75. Any other start is refused at once with the reason and exit 75. A new worker is also
-refused when the 5-hour window is `SB_ZAI_MAX_USED_PCT` (default 50) or more used; an
-unreadable meter lets it start. A server that carries many chats asks per chat with
-`sb zai-slot hold`. `SB_ZAI_BG_GATE=0` turns the rule off; `SB_ZAI_BG_LOCK` moves the files.
+refused at 90% of the week or `SB_ZAI_MAX_USED_PCT` (default 50%) of the 5-hour window.
+With another worker running, the 5-hour ceiling drops to 20% if higher. Resumes need
+both windows below 100%. An unreadable limit warns and leaves the other check in force.
+A server that carries many chats asks per chat with `sb zai-slot hold`. Set
+`SB_ZAI_BG_GATE=0` to turn the rule off or `SB_ZAI_BG_LOCK` to move the lock files.
 
 Two transports, picked automatically per agent:
 
