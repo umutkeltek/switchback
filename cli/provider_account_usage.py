@@ -12,6 +12,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,8 +24,9 @@ FAMILIES = {"zai": "zai", "zai-coding": "zai", "zai-coding-headroom": "zai",
 DEFAULT_ENV = {"zai": "ZAI_API_KEY", "minimax": "MINIMAX_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
                "openrouter": "OPENROUTER_API_KEY", "neuralwatt": "NEURALWATT_API_KEY"}
 # Every family here is collected natively; callers must not also bridge it.
-DIRECT_FAMILIES = frozenset(DEFAULT_ENV)
-HOSTS = {"zai": {"global": "api.z.ai", "cn": "open.bigmodel.cn"},
+DIRECT_FAMILIES = frozenset(DEFAULT_ENV) | {"commandcode"}
+HOSTS = {"commandcode": {"global": "api.commandcode.ai"},
+         "zai": {"global": "api.z.ai", "cn": "open.bigmodel.cn"},
          "minimax": {"global": "api.minimax.io", "cn": "api.minimaxi.com"},
          "deepseek": {"global": "api.deepseek.com"},
          "openrouter": {"global": "openrouter.ai"},
@@ -429,6 +431,57 @@ def discover(definitions, families, environment=None, *, disabled_slots=()):
     return accounts
 
 
+def commandcode_account(runtime):
+    path = Path(runtime) / "config/commandcode.key"
+    token = None
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077 and info.st_size < 4096:
+                value = stream.read(4096).decode("ascii").strip()
+                if value and value.isprintable() and " " not in value and "..." not in value:
+                    token = value
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        pass
+    return {"provider": "commandcode", "slot": "goat", "account_label": "Command Code GOAT",
+            "source": "native/commandcode", "credential_ref": "config/commandcode.key",
+            "credential_revision": hashlib.sha256((token or "").encode()).hexdigest(), "region": "global",
+            "_token": token, "_error": None if token else "credential_unavailable"}
+
+
+def parse_commandcode(subscription, billing, now, make_window):
+    try:
+        plan = subscription["data"]
+        credits, limits = billing["credits"], billing["windowLimits"]
+        if (subscription["success"] is not True or plan["status"] != "active"
+                or plan["planId"] != "individual-goat" or limits["limited"] is not True):
+            raise UsageError("inactive_or_unknown_subscription")
+        expiry = datetime.fromisoformat(plan["currentPeriodEnd"].replace("Z", "+00:00"))
+        if expiry.tzinfo is None or expiry.timestamp() <= now:
+            raise UsageError("subscription_expired")
+        balance = numeric(credits["monthlyCredits"])
+        purchased = numeric(credits["purchasedCredits"])
+        if balance is None or balance < 0 or purchased is None or purchased < 0:
+            raise UsageError("invalid_response")
+        windows = []
+        for key, name, minutes in (("fiveHour", "five_hour", 300), ("weekly", "seven_day", 10080)):
+            raw = limits[key]
+            used, total, reset = numeric(raw["used"]), numeric(raw["cap"]), epoch(raw["resetAt"])
+            if (used is None or total is None or used < 0 or total <= 0 or not isinstance(raw["exceeded"], bool)
+                    or (reset is None and used != 0) or (reset is not None and not now < reset <= now + minutes * 60 + 300)):
+                raise UsageError("invalid_response")
+            pct = 100 if raw["exceeded"] or limits["exceeded"] is not None else percent(100 * used / total)
+            windows.append(make_window(name, pct, reset, now, now, minutes))
+        return windows, ["GOAT base credits before model discounts"], [
+            {"kind": "prepaid", "balance": purchased, "currencyCode": "USD", "period": "Purchased credits"},
+            {"kind": "subscription", "balance": balance, "currencyCode": "USD", "period": "GOAT monthly credits",
+             "resets_at": plan["currentPeriodEnd"]}]
+    except (ValueError, OverflowError, OSError, AttributeError, TypeError, KeyError):
+        raise UsageError("invalid_response") from None
+
+
 def collect(account, timeout, now, make_window, transport=https_json):
     error = account.get("_error")
     if error:
@@ -436,6 +489,12 @@ def collect(account, timeout, now, make_window, transport=https_json):
     family, region, token = account["provider"], account["region"], account["_token"]
     host = HOSTS[family][region]
     deadline = time.monotonic() + timeout
+    if family == "commandcode":
+        plan = transport(host, "/alpha/billing/subscriptions", token, timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UsageError("timeout")
+        return parse_commandcode(plan, transport(host, "/alpha/billing/credits", token, remaining), now, make_window)
     if family in BALANCE_ENDPOINTS:
         path, parse = BALANCE_ENDPOINTS[family]
         return parse(transport(host, path, token, timeout), now, make_window)

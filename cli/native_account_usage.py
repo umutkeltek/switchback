@@ -595,7 +595,7 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
         families &= {ALIASES.get(provider, provider)}
     # Direct provider collectors resolve only the existing configured env references.
     # The redacted config supplies references/account ids, never credential values.
-    from provider_account_usage import discover, collect, UsageError, DIRECT_FAMILIES
+    from provider_account_usage import discover, collect, commandcode_account, UsageError, DIRECT_FAMILIES
     # CodexBar honours its own provider switches and answers an unknown provider with every
     # enabled one. When its settings exist, a gateway-only family it does not collect has no
     # usage source: report that once instead of querying, failing and retrying it forever.
@@ -606,6 +606,10 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
     definitions, definitions_error = (query([sb, "config", "get", "providers", "--json"], 15)
                                       if families & DIRECT_FAMILIES else ([], None))
     direct = discover(definitions, families, disabled_slots=disabled)
+    if provider in ("all", "commandcode") and "goat" not in disabled:
+        account = commandcode_account(runtime)
+        if account:
+            direct.append(account)
     direct_rows = []
     deadline = time.monotonic() + timeout
     for account in direct:
@@ -622,7 +626,7 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
                "balances": previous.get("balances", []), "observed_at": previous.get("observed_at")}
         if previous.get("refresh_error"):
             row["refresh_error"] = previous["refresh_error"]
-        error = "credential_inventory_unavailable" if definitions_error else account.get("_error")
+        error = "credential_inventory_unavailable" if definitions_error and account["provider"] != "commandcode" else account.get("_error")
         if should_refresh(args, account["provider"], account["slot"]) and not error:
             try:
                 remaining = deadline - time.monotonic()
@@ -639,6 +643,9 @@ def _report(args, runtime, sb, fs, *, persist=False, native_refresh=None):
         if error:
             row["refresh_error"] = error
         row["relogin_required"] = row.get("refresh_error") == "authentication_required"
+        if account["provider"] == "commandcode":
+            funding = {item.get("kind"): item.get("balance") for item in row["balances"]}
+            row["enabled"] = funding.get("prepaid") == 0 and (funding.get("subscription") or 0) > 0
         direct_rows.append(row)
     rows += direct_rows
     families -= DIRECT_FAMILIES
@@ -875,7 +882,7 @@ def refresh_plan(groups, schedules, sb):
             # A seat with a usage key is still readable after its sign-in ends.
             "needs_login": bool(rows) and all(row.get("relogin_required") and not row.get("usage_key_configured")
                                               for row in rows),
-            "enabled": not rows or any(row.get("enabled", True) for row in rows)})
+            "enabled": not rows or any(row.get("enabled", True) or row.get("provider") == "commandcode" for row in rows)})
     result, error = query([sb, "profile", "accounts", "refresh-plan",
                            "--observations-json", json.dumps(observations), "--json"], 15)
     if error or not isinstance(result, dict) or result.get("schema") != "switchback/usage-refresh-plan@1":

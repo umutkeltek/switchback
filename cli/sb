@@ -470,6 +470,7 @@ _take_invocation_overrides() {
   local -a rest=()
   while (( $# )); do
     case "$1" in
+      --) rest+=("$@"); break ;;
       --effort) SB_INVOKE_EFFORT="${2:-}"; shift 2 ;;
       --effort=*) SB_INVOKE_EFFORT="${1#--effort=}"; shift ;;
       --lane-model) SB_INVOKE_MODEL="${2:-}"; shift 2 ;;
@@ -3303,6 +3304,10 @@ PY
 _lane_health() {
   local name="$1" key_env="$2" tap="${3:-}" route="${4:-}"
   local secret key_status="unset" tap_status="n/a" route_status="n/a"
+  if [[ "$name" == commandcode && -s "$SB_RUNTIME_ROOT/config/commandcode.key" ]]; then
+    print -r -- "set|n/a|direct"
+    return
+  fi
   secret="$(_lane_secret_status "$name" "$key_env")"
   case "$secret" in env|vault:*) key_status="set" ;; esac
   if [[ -n "$tap" ]]; then
@@ -6287,16 +6292,69 @@ _probe_json_endpoint "NeuralWatt chat+stream+tools" "https://api.neuralwatt.com/
 print " no restart performed"
 }
 
+_run_commandcode() {
+  local client="$1" details model effort chome base="https://api.commandcode.ai/provider"
+  shift
+  if (( $# == 1 )) && [[ "$1" == --version ]]; then
+    case "$client" in
+      opencode) exec opencode --version ;;
+      codex) exec "$NATIVE_CODEX" --version ;;
+      claude) exec "$NATIVE_CLAUDE" --version ;;
+    esac
+  fi
+  details="$(python3 -B "${SB_CLI_PATH:h}/commandcode.py" "$SB_RUNTIME_ROOT" prepare "$client" "$SB_INVOKE_MODEL" "$SB_INVOKE_EFFORT")" || return 1
+  local -a values=("${(@f)details}")
+  model="$values[1]"
+  effort="$values[2]"
+  case "$client" in
+    opencode)
+      export OPENCODE_CONFIG_CONTENT="$values[3]"
+      case "${1:-}" in
+        serve|acp|--version|-v|--help|-h) ;;
+        *)
+          if (( ${@[(I)--server]} || ${@[(I)--server=*]} )); then
+            print -ru2 -- "A remote OpenCode server cannot use this local subscription."
+            return 2
+          fi
+          (( ${@[(I)--standalone]} )) || set -- --standalone "$@"
+          ;;
+      esac
+      exec opencode "$@"
+      ;;
+    claude)
+      export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=0
+      _exec_claude_provider_mode commandcode "$base" "$(<"$SB_RUNTIME_ROOT/config/commandcode.key")" "$model" "$model" "$model" "$model" "$effort" "" "Command Code" "$model" "$@"
+      ;;
+    codex)
+      chome="$(_codex_provider_home commandcode)" || return 1
+      _codex_seed_governance "$chome"
+      export CODEX_HOME="$chome" CMD_API_KEY="$(<"$SB_RUNTIME_ROOT/config/commandcode.key")"
+      exec "$NATIVE_CODEX" -c 'model_provider="commandcode"' \
+        -c 'model_providers.commandcode={name="Command Code",base_url="https://api.commandcode.ai/provider/v1",wire_api="responses",env_key="CMD_API_KEY",requires_openai_auth=false,supports_websockets=false}' \
+        -c "model=\"$model\"" -c "model_reasoning_effort=\"$effort\"" -c 'web_search="disabled"' "$@"
+      ;;
+    api)
+      [[ "${1:-}" == -- ]] && shift
+      (( $# )) || { print -ru2 -- "Provide a client command after --"; return 2; }
+      export CMD_API_KEY="$(<"$SB_RUNTIME_ROOT/config/commandcode.key")"
+      export OPENAI_API_KEY="$CMD_API_KEY" OPENAI_BASE_URL="$base/v1" OPENAI_MODEL="$model"
+      export COMMANDCODE_SESSION_ID="${COMMANDCODE_SESSION_ID:-$(uuidgen)}" COMMANDCODE_EFFORT="$effort"
+      exec "$@"
+      ;;
+  esac
+}
+
 sb_run() {
  local client="${1:-}" source=""
 [[ -n "$client" ]] || {
-print "usage: sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|lmstudio|nvidia-build|openrouter-free|LANE> [args]"
+print "usage: sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|commandcode|lmstudio|nvidia-build|openrouter-free|LANE> [args]"
 return 1
 }
  shift
  local -a rest=()
  while (( $# )); do
  case "$1" in
+ --) rest+=("$@"); break ;;
  --with) source="${2:-}"; shift 2 ;;
  --with=*) source="${1#--with=}"; shift ;;
  *) rest+=("$1"); shift ;;
@@ -6306,6 +6364,7 @@ return 1
  _take_invocation_overrides "${rest[@]}"
  rest=("${SB_INVOKE_REST[@]}")
  case "$client:$source" in
+codex:commandcode|claude:commandcode|opencode:commandcode|api:commandcode) _run_commandcode "$client" "${rest[@]}" ;;
 codex:zai|codex:z.ai|codex:glm) _run_codex_lane zai "${rest[@]}" ;;
 codex:zai-direct|codex:zai/api|codex:glm-direct) _run_codex_lane_direct zai "${rest[@]}" ;;
 claude:zai|claude:z.ai|claude:glm) _run_claude_lane zai "${rest[@]}" ;;
@@ -6467,6 +6526,11 @@ _connect_model_ids() {
 }
 
 sb_connect() {
+  if [[ "${1:-}" == commandcode ]]; then
+    shift
+    python3 -B "${SB_CLI_PATH:h}/commandcode.py" "$SB_RUNTIME_ROOT" connect "$@"
+    return $?
+  fi
   local name="" preset="" preset_explicit=0 au="" ou="" ke="" model="" fast="" wire="chat"
   local au_set=0 ou_set=0 ke_set=0 model_set=0
   local alias="" agent="claude" verify=1 yes=0
@@ -7800,7 +7864,7 @@ sb claude [--mode tap|native|free] [--account NAME] [args]
   sb codex-lmstudio [--fast|--route ROUTE] [args]   gateway route, default ${SB_LMSTUDIO_CODE_ROUTE}
   sb claude-lmstudio [--fast|--route ROUTE] [args]  gateway route, default ${SB_LMSTUDIO_CODE_ROUTE}
  sb opencode-lmstudio [args] direct OpenCode LM Studio provider
-sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|lmstudio|LANE> [args]
+sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|commandcode|lmstudio|LANE> [args]
 sb modes generate [--repo|--dir DIR|--dry-run] derives shortcut wrappers from built-ins + lane files
  sb lane list shows coding-plan lanes plus built-in gateway route ladder
  sb claude accounts | init --account NAME | doctor --account NAME
@@ -7841,7 +7905,8 @@ sb registry [providers|costs|capabilities|benchmarks|model|probe|score] provider
   sb local models|current|use code|fast ID   select loaded LM Studio identifiers
   sb codex-lmstudio | claude-lmstudio        local LM Studio through Switchback gateway
   sb opencode-lmstudio                       direct OpenCode LM Studio provider
-  sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|lmstudio|LANE> [args]
+  sb connect commandcode [--agent opencode|codex|claude|api] [--models | --model ID --effort high]
+  sb run <codex|claude|opencode> --with <zai|zai-direct|neuralwatt|opencode-go|commandcode|lmstudio|LANE> [args]
   sb claude accounts         list native Claude profiles
   sb claude init --account X create a native Claude profile
   sb claude doctor --account X explain config/history/auth/entitlement for a profile
