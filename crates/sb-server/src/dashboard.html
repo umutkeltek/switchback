@@ -1260,7 +1260,7 @@ function authHeaders(extra = {}) {
 }
 
 async function jsonGet(path) {
-  const response = await fetch(path, { headers: authHeaders() });
+  const response = await fetch(path, { headers: authHeaders(), signal: AbortSignal.timeout(12000) });
   if (!response.ok) throw new Error(`${path} -> ${response.status}`);
   return response.json();
 }
@@ -2012,7 +2012,30 @@ function render() {
   renderCommands(setup);
 }
 
+let refresh = null;
+let previewRevision = 0;
+
+function clearPreview() {
+  ++previewRevision;
+  app.routePreview = null;
+}
+
+function resetKey() {
+  refresh = null;
+  app.data = {};
+  app.endpointErrors = {};
+  app.selectedProfileId = null;
+  clearPreview();
+  $("routeModel").dataset.touched = "";
+  $("routeModel").value = "";
+  $("apiKey").value = storedKey();
+  render();
+  tick();
+}
+
 async function tick() {
+  if (refresh) return;
+  const request = refresh = {key: storedKey()};
   const endpoints = [
     ["health", "/health"],
     ["providers", "/v1/providers"],
@@ -2025,17 +2048,22 @@ async function tick() {
     ["runtimeState", "/cp/v1/runtime-state"]
   ];
   const results = await Promise.allSettled(endpoints.map(([, path]) => jsonGet(path)));
+  if (request !== refresh) return;
+  refresh = null;
+  if (storedKey() !== request.key) return resetKey();
   app.endpointErrors = {};
   results.forEach((result, index) => {
     const [key] = endpoints[index];
     if (result.status === "fulfilled") {
       app.data[key] = result.value;
     } else {
+      app.data[key] = null;
       app.endpointErrors[key] = result.reason?.message || "request failed";
     }
   });
-  if (!app.selectedProfileId && profiles()[0]) {
-    app.selectedProfileId = profiles()[0].id;
+  if (!profiles().some(profile => profile.id === app.selectedProfileId)) {
+    app.selectedProfileId = profiles()[0]?.id || null;
+    clearPreview();
   }
   const profile = selectedProfile();
   if (profile && !$("routeModel").dataset.touched) {
@@ -2047,10 +2075,22 @@ async function tick() {
 async function runRoutePreview() {
   const model = $("routeModel").value.trim() || preferredModel(selectedProfile() || {});
   $("routeModel").value = model;
-  app.routePreview = await jsonPost("/cp/v1/route-preview", {
-    model,
-    messages: [{ role: "user", content: "route preview only" }]
-  });
+  clearPreview();
+  const revision = previewRevision;
+  const key = storedKey();
+  render();
+  try {
+    const result = await jsonPost("/cp/v1/route-preview", {
+      model,
+      messages: [{ role: "user", content: "route preview only" }]
+    });
+    if (revision !== previewRevision || key !== storedKey()) return;
+    app.routePreview = result;
+  } catch (error) {
+    if (revision !== previewRevision || key !== storedKey()) return;
+    app.routePreview = { error: error.message || "Route preview failed" };
+    showToast("Route preview failed");
+  }
   render();
 }
 
@@ -2059,6 +2099,7 @@ document.addEventListener("click", async (event) => {
   if (!target) return;
   try {
     if (target.dataset.profile) {
+      clearPreview();
       app.selectedProfileId = target.dataset.profile;
       $("routeModel").dataset.touched = "";
       $("routeModel").value = preferredModel(selectedProfile() || {});
@@ -2070,6 +2111,7 @@ document.addEventListener("click", async (event) => {
       app.inspector = target.dataset.inspectorJump;
       render();
     } else if (target.dataset.profileAction) {
+      clearPreview();
       app.selectedProfileId = target.dataset.profileAction;
       app.inspector = "clients";
       $("routeModel").value = preferredModel(selectedProfile() || {});
@@ -2105,23 +2147,20 @@ document.addEventListener("click", async (event) => {
 $("apiKey").value = storedKey();
 $("apiKey").addEventListener("change", (event) => {
   localStorage.setItem("switchback.apiKey", event.target.value.trim());
-  tick();
+  resetKey();
+});
+window.addEventListener("storage", event => {
+  if (event.key === "switchback.apiKey" || event.key === null) resetKey();
 });
 $("routeModel").addEventListener("input", () => {
   $("routeModel").dataset.touched = "true";
+  clearPreview();
+  render();
 });
-$("previewRoute").addEventListener("click", async () => {
-  try {
-    await runRoutePreview();
-  } catch (error) {
-    app.routePreview = { error: error.message || "route preview failed" };
-    renderRoutePreviewOutput();
-    showToast("Route preview failed");
-  }
-});
+$("previewRoute").addEventListener("click", runRoutePreview);
 $("copyPreviewCurl").addEventListener("click", () => copyText(routePreviewCurl($("routeModel").value.trim() || "coding")));
 $("clearPreview").addEventListener("click", () => {
-  app.routePreview = null;
+  clearPreview();
   render();
 });
 $("openCommands").addEventListener("click", () => {
