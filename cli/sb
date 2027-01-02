@@ -1705,8 +1705,12 @@ sb_status() {
         # perfectly present credential still cannot authenticate. Readiness has one
         # owner — `sb doctor <lane>`, which runs a real completion. This board
         # reports the credential's source and claims nothing about readiness.
-        case "$ks" in env) k="cred:env" ;; vault:*) k="cred:vault" ;; *) k="cred:none" ;; esac
-        print "  lane ${SB_LANE_NAME}: claude tap :${SB_LANE_ANTHROPIC_TAP:-–}$([[ -n "$SB_LANE_ANTHROPIC_TAP" ]] && { _listening "$SB_LANE_ANTHROPIC_TAP" && echo ↑ || echo ↓; }) · codex route ${SB_LANE_CODEX_ROUTE:-${SB_LANE_ROUTE:-–}} · ${SB_LANE_MODEL} · ${k}" )
+        case "$ks" in file|env) k="cred:$ks" ;; vault:*) k="cred:vault" ;; *) k="cred:none" ;; esac
+        if [[ "$SB_LANE_NAME" == commandcode ]]; then
+          print "  lane commandcode: direct · ${SB_LANE_MODEL} · ${k}"
+          exit 0
+        fi
+        print "  lane ${SB_LANE_NAME}: claude tap :${SB_LANE_ANTHROPIC_TAP:-–}$([[ -n "${SB_LANE_ANTHROPIC_TAP:-}" ]] && { _listening "$SB_LANE_ANTHROPIC_TAP" && echo ↑ || echo ↓; }) · codex route ${SB_LANE_CODEX_ROUTE:-${SB_LANE_ROUTE:-–}} · ${SB_LANE_MODEL} · ${k}" )
     done
   fi
   local native_json; native_json="$(_native_status_json || true)"
@@ -2152,7 +2156,7 @@ _pulse_lanes() {
       [[ "$key_status" == set && "$route_status" == loaded ]] && (( route_healthy += 1 ))
     }
     level="ok"
-    [[ "$key_status" == set && "$tap_status" != down && ( "$route_status" == loaded || "$route_status" == n/a ) ]] || level="warn"
+    [[ "$key_status" == set && "$tap_status" != down && ( "$route_status" == loaded || "$route_status" == n/a || "$route_status" == direct ) ]] || level="warn"
     detail="key[${key_env:-?}]=${key_status}, tap=${tap_status}, route=${route_status}"
     _pulse_add "lane:${name}" "lanes" "$level" "$detail"
   done
@@ -3034,6 +3038,7 @@ PY
 sb_doctor() {
   if (( $# )); then
     case "$1" in
+      commandcode) python3 -B "${SB_CLI_PATH:h}/commandcode.py" "$SB_RUNTIME_ROOT" doctor ;;
       zai|z.ai|claude-zai) _doctor_zai ;;
       neuralwatt|nw) shift; _doctor_neuralwatt "$@" ;;
       mode-d|moded|claude-remote) shift; _doctor_mode_d "$@" ;;
@@ -3275,6 +3280,10 @@ _lane_valid_endpoint() {
 _lane_valid_model() { [[ "$1" =~ '^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$' ]]; }
 _lane_secret_status() {
   local name="$1" key_env="$2" providers
+  if [[ "$name" == commandcode ]]; then
+    python3 -B "${SB_CLI_PATH:h}/commandcode.py" "$SB_RUNTIME_ROOT" status
+    return
+  fi
   local provider_id="${name}-coding"
   [[ -n "$key_env" && -n "$(_lane_keyval "$key_env")" ]] && { print -r -- "env"; return 0; }
   providers="$(_switchback config get providers --json --config "$SB_CONFIG" 2>/dev/null)" || providers="[]"
@@ -3304,12 +3313,12 @@ PY
 _lane_health() {
   local name="$1" key_env="$2" tap="${3:-}" route="${4:-}"
   local secret key_status="unset" tap_status="n/a" route_status="n/a"
-  if [[ "$name" == commandcode && -s "$SB_RUNTIME_ROOT/config/commandcode.key" ]]; then
-    print -r -- "set|n/a|direct"
+  secret="$(_lane_secret_status "$name" "$key_env")"
+  case "$secret" in file|env|vault:*) key_status="set" ;; esac
+  if [[ "$name" == commandcode ]]; then
+    print -r -- "${key_status}|n/a|direct"
     return
   fi
-  secret="$(_lane_secret_status "$name" "$key_env")"
-  case "$secret" in env|vault:*) key_status="set" ;; esac
   if [[ -n "$tap" ]]; then
     _listening "$tap" && tap_status="up" || tap_status="down"
   fi
@@ -3611,6 +3620,11 @@ _lane_list() {
       codex_route="${SB_LANE_CODEX_ROUTE:-${SB_LANE_ROUTE:-}}"
       health="$(_lane_health "$SB_LANE_NAME" "$SB_LANE_KEY_ENV" "${SB_LANE_ANTHROPIC_TAP:-}" "$codex_route")"
       IFS='|' read -r key_status tap_status route_status <<< "$health"
+      if [[ "$SB_LANE_NAME" == commandcode ]]; then
+        print " commandcode direct model=${SB_LANE_MODEL} key=${key_status}"
+        [[ "$key_status" == set ]] || print " sb connect commandcode --replace-key"
+        exit 0
+      fi
       [[ "$key_status" == set ]] && kp="%F{green}set%f" || kp="%F{yellow}unset -> sb lane key ${SB_LANE_NAME}%f"
       print -P " %F{cyan}${SB_LANE_NAME}%f model=${SB_LANE_MODEL} key[${SB_LANE_KEY_ENV}]=${kp}"
       if [[ -n "${SB_LANE_HEADROOM_PORT:-}" ]]; then
@@ -3655,7 +3669,7 @@ _doctor_lanes() {
       IFS='|' read -r key_status tap_status route_status <<< "$health"
       print "    ${SB_LANE_NAME}: key=${key_status} tap=${tap_status} route=${route_status}"
       [[ "$key_status" == set && "$tap_status" != down &&
-         ( "$route_status" == loaded || "$route_status" == n/a ) ]]
+         ( "$route_status" == loaded || "$route_status" == n/a || "$route_status" == direct ) ]]
     ) || bad=1
   done
   return $bad

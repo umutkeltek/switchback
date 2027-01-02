@@ -461,6 +461,7 @@ Use one [Command Code provider key](https://commandcode.ai/docs/provider) with e
 
 ```sh
 sb connect commandcode
+sb doctor commandcode
 sb limits --provider commandcode --refresh
 sb run opencode --with commandcode
 sb run codex --with commandcode
@@ -475,7 +476,7 @@ sb connect commandcode --agent opencode --model deepseek/deepseek-v4.1-flash --e
 sb run opencode --with commandcode --effort high --lane-model deepseek/deepseek-v4.1-flash
 ```
 
-Switchback saves choices in the provider lane and keeps the key in its runtime under `config/commandcode.key` with owner-only access. Use `sb connect commandcode --replace-key` to validate and install a replacement. The clients use the provider directly with native session headers. OpenCode runs in isolation so an existing service cannot select another subscription.
+`sb doctor commandcode` checks the subscription and verifies each saved model against the live catalog without sending a prompt. Switchback saves choices in the provider lane and keeps the key in its runtime under `config/commandcode.key` with owner-only access. Use `sb connect commandcode --replace-key` to validate and install a replacement. The clients use the provider directly with native session headers. OpenCode runs in isolation so an existing service cannot select another subscription.
 
 For a trusted OpenAI-compatible program, run `sb run api --with commandcode -- python3 my_client.py`. The child receives `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `CMD_API_KEY`, `OPENAI_MODEL`, `COMMANDCODE_EFFORT` and `COMMANDCODE_SESSION_ID`. Pass the model and supported effort fields to the SDK. Send `CommandCode-Session-Id` with the same value throughout a conversation and a new value for each new conversation. Supply `COMMANDCODE_SESSION_ID` when resuming one. Put all client options after `--`.
 

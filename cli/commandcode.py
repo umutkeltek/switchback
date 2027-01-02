@@ -43,6 +43,12 @@ def defaults(lane):
     return result
 
 
+def model_catalog(account):
+    result = https_json("api.commandcode.ai", "/provider/v1/models", account["_token"], 10)
+    return {item["id"]: item["supported_endpoints"] for item in result["data"]
+            if re.fullmatch(r"[A-Za-z0-9_./:-]+", item["id"])}
+
+
 def connect(root, args):
     parser = argparse.ArgumentParser(prog="sb connect commandcode")
     parser.add_argument("--agent", choices=tuple(WIRES), default="opencode")
@@ -68,9 +74,7 @@ def connect(root, args):
     if lane.exists() and "SB_LANE_NAME='commandcode'" not in lane.read_text().splitlines():
         raise UsageError("Existing lane belongs to another setup")
     if options.models or model != FLASH:
-        catalog = https_json("api.commandcode.ai", "/provider/v1/models", account["_token"], 10)
-        names = sorted(item["id"] for item in catalog["data"] if WIRES[options.agent] in item["supported_endpoints"]
-                       and re.fullmatch(r"[A-Za-z0-9_./:-]+", item["id"]))
+        names = sorted(name for name, endpoints in model_catalog(account).items() if WIRES[options.agent] in endpoints)
         if options.models:
             print(*names, sep="\n")
             return
@@ -104,6 +108,18 @@ def opencode_config(root, model, effort):
 def main(root, action, *args):
     if action == "connect":
         return connect(root, args)
+    if action == "status":
+        account = commandcode_account(root)
+        return print("file" if account and not account.get("_error") else "unset")
+    if action == "doctor":
+        account = commandcode_account(root)
+        require_room(account)
+        catalog = model_catalog(account)
+        for agent, (model, effort) in defaults(root / "config/lanes/commandcode.env").items():
+            if WIRES[agent] not in catalog.get(model, ()):
+                raise UsageError(f"Model unavailable for {agent}. Check sb connect commandcode --agent {agent} --models")
+            print(agent, model, effort)
+        return print("GOAT subscription and model compatibility verified. No inference requested.")
     agent, model, effort = args
     preset = defaults(root / "config/lanes/commandcode.env")[agent]
     model, effort = model or preset[0], effort or preset[1]

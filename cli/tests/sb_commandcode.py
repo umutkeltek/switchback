@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -79,6 +81,37 @@ class CommandCodeTests(unittest.TestCase):
         self.assertNotIn("fixture-value", json.dumps(config))
         self.assertEqual(config["small_model"], config["model"])
         self.assertEqual(config["enabled_providers"], ["commandcode-goat"])
+
+    def test_status_does_not_require_a_tap_or_use_an_unrelated_env_key(self):
+        client.save(self.path, "fixture-value")
+        (self.root / "manifest.json").write_text("{}")
+        with patch.object(client, "require_room"), patch("builtins.print"):
+            client.connect(self.root, [])
+        cli = Path(client.__file__).with_name("sb")
+        env = dict(HOME=str(self.root), PATH=os.environ["PATH"], SWITCHBACK_RUNTIME_ROOT=str(self.root),
+                   SB_SESSION_MODE="separated", SB_BIN="/usr/bin/false", SB_LSOF_BIN="/usr/bin/false",
+                   SB_GATEWAY="http://localhost:1", CMD_API_KEY="unused-key")
+        for mode, label in [(0o600, "file"), (0o644, "none")]:
+            self.path.chmod(mode)
+            result = subprocess.run(["zsh", cli, "status"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("parameter not set", result.stderr)
+            self.assertIn("lane commandcode: direct", result.stdout)
+            self.assertIn("cred:" + label, result.stdout)
+            for key in ("fixture-value", "unused-key"):
+                self.assertNotIn(key, result.stderr + result.stdout)
+
+    def test_doctor_checks_room_and_each_client_without_inference(self):
+        client.save(self.path, "fixture-value")
+        endpoints = list(set(client.WIRES.values()))
+        catalog = {"data": [{"id": client.FLASH, "supported_endpoints": endpoints}]}
+        with patch.object(client, "require_room") as check, patch.object(client, "https_json", return_value=catalog) as get, patch("builtins.print"):
+            client.main(self.root, "doctor")
+            check.assert_called_once()
+            get.assert_called_once_with("api.commandcode.ai", "/provider/v1/models", "fixture-value", 10)
+            endpoints.remove("/messages")
+            with self.assertRaisesRegex(meter.UsageError, "claude"):
+                client.main(self.root, "doctor")
 
     def test_separate_harness_effort(self):
         client.save(self.path, "fixture-value")
