@@ -1349,7 +1349,8 @@ function nativeInitCommand() {
     "switchback setup native --config switchback.yaml",
     "switchback setup pack install native-token-adapter --config switchback.yaml",
     "switchback serve --config switchback.yaml",
-    "open http://127.0.0.1:8765/"
+    'SWITCHBACK_BASE_URL="http://${SWITCHBACK_HOST:-localhost}:${SWITCHBACK_PORT:-8765}"',
+    'open "${SWITCHBACK_BASE_URL%/}/"'
   ].join("\n");
 }
 
@@ -1687,13 +1688,13 @@ function renderRouteGraph() {
         <path d="M0,0 L10,5 L0,10 z" fill="#c98924"></path>
       </marker>
     </defs>
-    <path class="edge active" marker-end="url(#arrow)" d="M122 216C154 216 170 216 202 216"></path>
-    <path class="edge active" marker-end="url(#arrow)" d="M314 216C342 216 358 216 388 216"></path>
-    <path class="edge active" marker-end="url(#arrow)" d="M506 216C534 216 550 216 580 216"></path>
-    <path class="edge fallback" marker-end="url(#arrowMuted)" d="M452 252C458 300 492 321 548 320"></path>
-    <path class="edge rejected" d="M372 188C396 126 442 108 496 132"></path>
-    <path class="edge" d="M70 260C164 320 271 292 358 248"></path>
-    <path class="edge" d="M94 170C188 118 282 136 372 186"></path>
+    <path class="edge active" marker-end="url(#arrow)" d="M122,216C154,216 170,216 202,216"></path>
+    <path class="edge active" marker-end="url(#arrow)" d="M314,216C342,216 358,216 388,216"></path>
+    <path class="edge active" marker-end="url(#arrow)" d="M506,216C534,216 550,216 580,216"></path>
+    <path class="edge fallback" marker-end="url(#arrowMuted)" d="M452,252C458,300 492,321 548,320"></path>
+    <path class="edge rejected" d="M372,188C396,126 442,108 496,132"></path>
+    <path class="edge" d="M70,260C164,320 271,292 358,248"></path>
+    <path class="edge" d="M94,170C188,118 282,136 372,186"></path>
     <g class="node primary" transform="translate(28 184)">
       <rect width="96" height="64" rx="6"></rect>
       <text x="12" y="25">Incoming</text>

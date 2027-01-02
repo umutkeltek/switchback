@@ -9,8 +9,13 @@ const document = { addEventListener(){}, getElementById(id) {
 }};
 const env={window:{addEventListener(){}},document, URL, AbortSignal, location:{origin:'http://localhost'}, console, localStorage:{
  getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v)},fetch:(path,opts)=>new Promise(done=>calls.push({path,done,opts}))};
-vm.runInNewContext(js.slice(0,js.lastIndexOf('\ntick();'))+'\nrender=()=>{};globalThis.api={app,tick,runRoutePreview};',env);
+vm.runInNewContext(js.slice(0,js.lastIndexOf('\ntick();'))+'\nrender=()=>{};globalThis.api={app,tick,runRoutePreview,nativeInitCommand};',env);
 const {app,tick,runRoutePreview} = env.api;
+const starter = env.api.nativeInitCommand().split('\n');
+assert.deepEqual(starter.slice(-2), [
+ 'SWITCHBACK_BASE_URL="http://${SWITCHBACK_HOST:-localhost}:${SWITCHBACK_PORT:-8765}"',
+ 'open "${SWITCHBACK_BASE_URL%/}/"',
+]);
 function finish(batch,value,ok=true) {
  batch.forEach(({done})=>done({ok,status:ok?200:401,json:async()=>({value})}));
 }
