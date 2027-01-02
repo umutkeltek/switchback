@@ -668,6 +668,7 @@ def summarize(db, now):
         entry["models"][model] = [model_total[0] + week_cost, model_total[1] + week_tokens]
         if not priced:
             entry["unpriced"][model] = entry["unpriced"].get(model, 0) + week_tokens
+    days = daily(db, now)
     result = []
     for provider in sorted(providers):
         entry = providers[provider]
@@ -675,6 +676,7 @@ def summarize(db, now):
         result.append({
             "provider": provider,
             "today": money(t[0], t[1]), "last_7_days": money(t[2], t[3]),
+            "days": [{"date": day, **money(*values.get(provider, (0, 0)))} for day, values in days],
             "accounts": [{"account": owner, "today": money(v[0], v[1]), "last_7_days": money(v[2], v[3]),
                           **({"unpriced_tokens": v[4]} if v[4] else {})}
                          for owner, v in sorted(entry["accounts"].items())],
@@ -684,6 +686,19 @@ def summarize(db, now):
                        for m, v in sorted(entry["models"].items(), key=lambda kv: -kv[1][0])],
             "unpriced_models": [{"model": m, "tokens_last_7_days": n} for m, n in sorted(entry["unpriced"].items())],
         })
+    return result
+
+
+def daily(db, now):
+    """Each local day of the seven-day window, oldest first, with (cost, tokens) per provider."""
+    today = datetime.fromtimestamp(now).date()
+    result = []
+    for back in range(6, -1, -1):
+        day = today - timedelta(days=back)
+        rows = db.execute(
+            "SELECT provider, SUM(cost_nanos), SUM(tokens) FROM totals WHERE bucket*?>=? AND bucket*?<? GROUP BY 1",
+            (BUCKET, local_midnight(day), BUCKET, local_midnight(day + timedelta(days=1)))).fetchall()
+        result.append((day.isoformat(), {provider: (cost, tokens) for provider, cost, tokens in rows}))
     return result
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Estimated token cost from local logs: pricing, dedupe across homes, attribution,
 incremental reads, local day buckets, and the off switch. Synthetic fixtures only."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -279,6 +279,11 @@ class BucketTests(unittest.TestCase):
             claude_total = provider(summary)
             self.assertEqual(claude_total["today"]["tokens"], 1002)
             self.assertEqual(claude_total["last_7_days"]["tokens"], 1001 + 1002)
+            self.assertEqual([day["date"] for day in claude_total["days"]],
+                             [(today - timedelta(days=back)).isoformat() for back in range(6, -1, -1)])
+            self.assertEqual([day["tokens"] for day in claude_total["days"]], [0, 0, 0, 0, 0, 1001, 1002])
+            self.assertAlmostEqual(sum(day["amount"] for day in claude_total["days"]),
+                                   claude_total["last_7_days"]["amount"], places=3)
         time.tzset()
 
 

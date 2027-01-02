@@ -1481,7 +1481,8 @@ native Claude and Codex account row, in the shape Switchback Bar draws:
 ```
 
 `today` is the machine's local calendar day; `last_7_days` is today and the six
-days before it. `unpriced_tokens` appears when a model has no pinned price; such
+days before it. `sb costs --json` also lists those seven days one by one under
+`days` for each provider, oldest first. `unpriced_tokens` appears when a model has no pinned price; such
 tokens are counted, listed under `unpriced_models` in `sb costs --json`, and
 never priced as zero.
 
