@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -17,7 +18,7 @@ class CommandCodeTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.path = self.root / "config/commandcode.key"
-        self.now = 1800000000
+        self.now = datetime(2027, 1, 15, 8, tzinfo=timezone.utc).timestamp()
         self.plan = dict(success=True, data=dict(status="active", planId="individual-goat",
                          currentPeriodEnd="2027-02-02T07:54:12Z"))
         window = dict(used=2, cap=14, exceeded=False, resetAt=(self.now + 3600) * 1000)
