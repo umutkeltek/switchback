@@ -270,6 +270,7 @@ run_sb opencode-go --kimi-code --help
 run_sb run codex --with opencode-go --version
 run_sb run claude --with opencode-go --version
 run_sb run opencode --with opencode-go --fast --help
+run_sb run opencode --with opencode-go run --model "deepseek-v4.1-flash#high" --standalone --format json "check sample"
 run_sb codex-lmstudio --version
 run_sb claude-lmstudio --fast --version
 run_sb claude-lmstudio --mcp --skills --version
@@ -311,6 +312,7 @@ assert_contains "$log" 'model_reasoning_effort="xhigh"'
 assert_contains "$log" 'CLAUDE_OPUS=opencode-go/deepseek-v4-flash'
 assert_contains "$log" 'OPENCODE_ARGS=-m opencode-go/kimi-k2.7-code --help'
 assert_contains "$log" 'OPENCODE_ARGS=-m opencode-go/deepseek-v4-flash --help'
+assert_contains "$log" 'OPENCODE_ARGS=run -m opencode-go/deepseek-v4.1-flash#high --standalone --format json check sample'
 assert_contains "$log" "CODEX_HOME=${CODEX_PROFILES}/_providers/zai-lane"
 assert_contains "$log" "CODEX_HOME=${CODEX_PROFILES}/_providers/zai-direct"
 assert_contains "$log" "CODEX_HOME=${CODEX_PROFILES}/_providers/gateway-neuralwatt"

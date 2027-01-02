@@ -5751,6 +5751,9 @@ _have opencode || { print "opencode not installed: brew install sst/tap/opencode
 _take_opencode_go_opts "$@" || return $?
 [[ "${OPENCODE_GO_LISTED:-0}" == "1" ]] && return 0
 print -P "%F{8}opencode -> OpenCode Go · model opencode-go/${OPENCODE_GO_MODEL} · direct OpenCode provider%f" >&2
+if [[ "${OPENCODE_GO_REST[1]:-}" == run ]]; then
+  exec opencode run -m "opencode-go/${OPENCODE_GO_MODEL}" "${OPENCODE_GO_REST[@]:1}"
+fi
 exec opencode -m "opencode-go/${OPENCODE_GO_MODEL}" "${OPENCODE_GO_REST[@]}"
 }
 
